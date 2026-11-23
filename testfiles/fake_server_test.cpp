@@ -228,10 +228,7 @@ int main(int argc, char** argv) {
   const std::string key = argc > 2 ? argv[2] : "fake_server_key.pem";
 
   setenv("SSL_CERT_FILE", cert.c_str(), 1);
-  unsetenv("HTTPS_PROXY");
-  unsetenv("https_proxy");
-  unsetenv("ALL_PROXY");
-  unsetenv("all_proxy");
+  // 代理变量保留：代理规则应让 127.0.0.0/8 走 DIRECT,no-resolve。
   unsetenv("IKAPB_HOST_IP");
   unsetenv("IKAPB_DNS_FAMILY");
 

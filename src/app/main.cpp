@@ -42,14 +42,10 @@ int main(int argc, char** argv) {
                    cert.c_str());
       return 2;
     }
-    // websock.hpp 会直接读这些环境变量：代理会把 127.0.0.1 绕到代理上，
-    // IKAPB_HOST_IP 会把本地 host 钉成线上 IP，IKAPB_DNS_FAMILY=6 会让
-    // 127.0.0.1 的解析失败。--fake 明确要求走本地直连，所以在进程内清掉。
+    // 代理变量保留：用户的代理规则会让 127.0.0.0/8 走 DIRECT,no-resolve。
+    // 但 IKAPB_HOST_IP 会把本地 host 钉成线上 IP，IKAPB_DNS_FAMILY=6 会让
+    // 127.0.0.1 的解析失败，这两个必须在 fake 模式下清掉。
     setenv("SSL_CERT_FILE", cert.c_str(), 1);
-    unsetenv("HTTPS_PROXY");
-    unsetenv("https_proxy");
-    unsetenv("ALL_PROXY");
-    unsetenv("all_proxy");
     unsetenv("IKAPB_HOST_IP");
     unsetenv("IKAPB_DNS_FAMILY");
     std::fprintf(stderr, "[fake] %s:%s cert=%s\n",
