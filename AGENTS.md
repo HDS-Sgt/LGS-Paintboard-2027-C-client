@@ -266,6 +266,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 ./main --dry-run        # 绑定 + 打印画�
 6. 声称完成前必须重新编译并跑最小验证（至少 §4 的 `replay_main` + `cmp`，见 `verification-before-completion` 纪律）。
 7. 新增/删除 `testfiles/` 程序时同步更新 `testfiles/README.md` 和本文件地图，避免下一个人找不到入口。
 8. `.protocol/` 里的 `ref_t.ppm`、`public_board.ppm`、`snap_full.zst`、`t_snap.zst` 是回归基线；要重新抓样本就换新文件名，不要覆盖。
+9. 用户要求：每次代码/文档修改验证通过后立即提交到本地 git，不要只留在工作区；未明确要求不要 `git push`。
 
 ## 6. 快速命令（均在本工作区实测通过）
 

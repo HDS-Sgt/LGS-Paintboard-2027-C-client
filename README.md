@@ -153,7 +153,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 ./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
 ```
 
-`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并清掉代理环境变量。默认不读 `tokens.json`：没有显式 token 时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
+`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并在当前进程内清掉 `HTTPS_PROXY` / `ALL_PROXY` / `IKAPB_HOST_IP` / `IKAPB_DNS_FAMILY`，避免本地连接被代理、钉 IP 或 DNS family 设置改道。默认不读 `tokens.json`：没有显式 token 时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
 
 常用参数：
 
