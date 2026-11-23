@@ -16,13 +16,21 @@
 make test
 ```
 
-本地假服务端 v1（真实 TLS/WS/zstd，只响应客户端，不注入竞争者；测试显式使用 NewSch1122）：
+独立假服务端在仓库根目录的 `fake_server/`，源码不属于 testfiles：
+
+```bash
+make fake-server       # 生成 ./fake-server 和根目录自签证书
+./fake-server          # 默认 127.0.0.1:18443
+./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
+```
+
+假服务端测试仍在这里，使用同一份 `fake_server/fake_server.hpp`：
 
 ```bash
 make test-fake-server
 ```
 
-它会在需要时生成 `testfiles/fake_server_cert.pem` / `fake_server_key.pem`（自签、SAN=IP:127.0.0.1，已被 `.gitignore` 忽略）。
+证书生成在仓库根目录：`fake_server_cert.pem` / `fake_server_key.pem`（自签、SAN=IP:127.0.0.1，已被 `.gitignore` 忽略）。
 
 只编译单个探针时：
 

@@ -24,6 +24,10 @@ struct Config {
   std::string port = "443";
   std::string proxy;
 
+  // --fake：连接独立 fake-server 进程（默认 127.0.0.1:18443）。
+  bool fake = false;
+  std::string fake_cert = "fake_server_cert.pem";
+
   std::int32_t offset_x = 0, offset_y = 0;
   std::uint32_t exec_ms = 20;
   std::uint32_t paint_ms = 250, repair_ms = 500, sonar_ms = 800;

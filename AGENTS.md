@@ -118,6 +118,10 @@ ikapb_impl_guide.md 2027 客户端实现手册（§12 旧单文件结构，§13 
 websock_guide.md    websock.hpp 操作指南
 repo/ikapb/         上游仓库（2027 分支检出；本地克隆，不入库）
 .protocol/          实机抓包样本（本地数据，不入库）
+fake_server/        独立假服务端：TLS/WS/zstd、严格 BATCH、画布/画笔/冷却/声纳
+  fake_server.hpp   共用的服务端实现（无竞争者）
+  main.cpp          `./fake-server` 独立进程入口
+fake-server         `make fake-server` 生成的独立服务端（默认 127.0.0.1:18443）
 testfiles/          探针与对拍程序；详见 testfiles/README.md
   replay_main.cpp   离线回放：Board + 协议层，快照/增量 → PPM
   tick_selftest.cpp BATCH/TICK/声纳/颜色自检
@@ -125,8 +129,8 @@ testfiles/          探针与对拍程序；详见 testfiles/README.md
   classic_scheduler_test/new_sch1122_test/new_sch1122_paint_test/
   new_sch1122_sonar_test/new_sch1122_repair_test/sonar_tiling_test/
   cli_test/alternate_scheduler_test
-  fake_server_test.cpp  本地假服务端 v1（TLS/WS/zstd、严格 BATCH、画布/冷却/声纳；
-                        仅响应客户端、无竞争者；测试显式用 NewSch1122）
+  fake_server_test.cpp  假服务端测试：直接状态机 + NewSch1122 端到端；
+                        服务端实现来自 fake_server/fake_server.hpp
   pub_decode/pub_apply/web_test 等探针
 pull_pub.sh         走 7890 代理拉公共画面（HTTP），失败回退直连
 snap_retry.sh       快照重试（HTTP，成功后出 PPM/PNG）
@@ -196,7 +200,8 @@ snap_retry.sh       快照重试（HTTP，成功后出 PPM/PNG）
 ```bash
 make            # 生成 ./main（src/app/main.cpp + 全部 src/）
 make test       # 构建全部测试二进制（不自动运行）
-make test-fake-server  # 本地 TLS/WS 假服务端 v1：状态机 + NewSch1122 完整小目标
+make fake-server       # 构建独立 ./fake-server（并生成根目录自签证书）
+make test-fake-server  # 假服务端测试：状态机 + NewSch1122 完整小目标
 ```
 - `zstd.h` 来自无 root 解包的 `.deps/zstd-dev/usr/include`（Makefile 已带 `-I`）；运行时链接系统 `libzstd.so.1`（dev 包装出来的 `.so` 软链可能不存在，别改成 `-lzstd` 后不检查）。
 - `stb_image.h` 已放在 `.deps/stb/`，由 `src/scheduler/target_builder.cpp` 相对包含，**不需要额外 `-I`**。

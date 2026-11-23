@@ -176,6 +176,10 @@ void print_usage(const char* program) {
   std::puts("  --sonar-stride N                 声纳采样步长（0=自动）");
   std::puts("  --round-cap N / --queue-cap N    生产/队列上限");
   std::puts("  --observe                        同时跑 public=1 观察连接");
+  std::puts("  --fake                           连接本地独立 fake-server（默认 127.0.0.1:18443）");
+  std::puts("  --fake-host <host>               fake-server 地址（默认 127.0.0.1）");
+  std::puts("  --fake-port <port>               fake-server 端口（默认 18443）");
+  std::puts("  --fake-cert <file>               信任的 fake-server 证书（默认 fake_server_cert.pem）");
   std::puts("  --scheduler <name>               调度器：classic（默认）/ newsch1122");
   std::puts("  --sonar-out <file.ppm>           退出时导出声纳表");
   std::puts("  --board-out <file.ppm>           退出时导出公共画面");
@@ -187,6 +191,12 @@ CliResult parse_cli(int argc, char** argv) {
 
   std::string tokens_path;
   bool tokens_path_set = false;
+
+  bool fake = false;
+  bool observe_explicit = false;
+  std::string fake_host = "127.0.0.1";
+  std::string fake_port = "18443";
+  std::string fake_cert = "fake_server_cert.pem";
 
   auto need = [&](int& i, const char* option) -> const char* {
     if (i + 1 >= argc) {
@@ -268,6 +278,27 @@ CliResult parse_cli(int argc, char** argv) {
       config.daemon = true;
     } else if (!std::strcmp(arg, "--observe")) {
       config.observe = true;
+      observe_explicit = true;
+    } else if (!std::strcmp(arg, "--fake")) {
+      fake = true;
+    } else if (!std::strcmp(arg, "--fake-host")) {
+      const char* value = need(i, arg);
+      if (!value) return result;
+      fake_host = value;
+    } else if (!std::strcmp(arg, "--fake-port")) {
+      const char* value = need(i, arg);
+      if (!value) return result;
+      char* end = nullptr;
+      const unsigned long parsed = std::strtoul(value, &end, 10);
+      if (!end || *end != '\0' || parsed == 0 || parsed > 65535) {
+        result.error = "bad --fake-port";
+        return result;
+      }
+      fake_port = value;
+    } else if (!std::strcmp(arg, "--fake-cert")) {
+      const char* value = need(i, arg);
+      if (!value) return result;
+      fake_cert = value;
     } else if (!std::strcmp(arg, "--scheduler")) {
       const char* value = need(i, arg);
       if (!value) return result;
@@ -343,7 +374,10 @@ CliResult parse_cli(int argc, char** argv) {
     }
   }
 
-  if (!tokens_path_set && !config.observe && file_readable("tokens.json"))
+  // --fake 默认不读 tokens.json：假服务端接受任意 token，合成一个就够；
+  // 要用真实 token 做本地测试时显式传 --tokens。
+  if (!tokens_path_set && !config.observe && !fake &&
+      file_readable("tokens.json"))
     tokens_path = "tokens.json";
   if (!tokens_path.empty()) {
     const std::size_t added = load_token_file(config, tokens_path);
@@ -354,6 +388,23 @@ CliResult parse_cli(int argc, char** argv) {
     if (const char* env = std::getenv("IKAPB_TOKEN"); env && *env) {
       if (!add_token(config, Group::Paint, env)) {
         result.error = "bad IKAPB_TOKEN";
+        return result;
+      }
+    }
+  }
+
+  if (fake) {
+    config.fake = true;
+    config.fake_cert = fake_cert;
+    config.host = fake_host;
+    config.port = fake_port;
+    config.proxy.clear();
+    // 没有 token 时给一个合成 paint token，保证 --fake --draw 能直接跑通。
+    // 显式 --observe 表示用户只想要公共流，此时不自动加 token。
+    if (config.tokens.empty() && !observe_explicit) {
+      const char* synthetic = "00000000-0000-0000-0000-000000000001";
+      if (!add_token(config, Group::Paint, synthetic)) {
+        result.error = "bad synthetic fake token";
         return result;
       }
     }

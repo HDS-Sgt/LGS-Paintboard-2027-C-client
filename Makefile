@@ -127,25 +127,38 @@ testfiles/alternate_scheduler_test: testfiles/alternate_scheduler_test.cpp \
 		src/scheduler/round_robin.cpp $(QUEUE_SRCS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
 
-HDRS := $(shell find include src -name '*.h' -o -name '*.hpp') websock.hpp common_head.hpp zstdwrap.hpp
+HDRS := $(shell find include src fake_server -name '*.h' -o -name '*.hpp') websock.hpp common_head.hpp zstdwrap.hpp
 
-# v1 假服务端：真实 TLS/WS/zstd，只响应客户端；测试显式使用 NewSch1122。
-testfiles/fake_server_cert.pem testfiles/fake_server_key.pem:
+# 独立假服务端：真实 TLS/WS/zstd，只响应客户端。
+# cert 是主目标，一次生成 cert+key；key 缺失时再补生成一对。
+fake_server_cert.pem:
 	openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-		-keyout testfiles/fake_server_key.pem \
-		-out testfiles/fake_server_cert.pem \
+		-keyout fake_server_key.pem \
+		-out fake_server_cert.pem \
 		-subj "/CN=127.0.0.1" \
 		-addext "subjectAltName=IP:127.0.0.1"
 
-testfiles/fake_server_test: testfiles/fake_server_test.cpp $(ENGINE_SRCS) $(HDRS)
+fake_server_key.pem: fake_server_cert.pem
+	@test -f fake_server_key.pem || openssl req -x509 -newkey rsa:2048 -nodes \
+		-days 3650 -keyout fake_server_key.pem -out fake_server_cert.pem \
+		-subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1"
+
+# 产物叫 fake-server，避免和源码目录 fake_server/ 冲突。
+fake-server: fake_server/main.cpp fake_server/fake_server.hpp $(PROTO_SRCS) $(HDRS)
+	$(CXX) $(CXXFLAGS) fake_server/main.cpp $(PROTO_SRCS) -o $@ $(LDLIBS)
+
+fake-server: fake_server_cert.pem fake_server_key.pem
+
+testfiles/fake_server_test: testfiles/fake_server_test.cpp \
+		fake_server/fake_server.hpp $(ENGINE_SRCS) $(HDRS)
 	$(CXX) $(CXXFLAGS) testfiles/fake_server_test.cpp $(ENGINE_SRCS) -o $@ $(LDLIBS)
 
-test-fake-server: testfiles/fake_server_test testfiles/fake_server_cert.pem testfiles/fake_server_key.pem
-	./testfiles/fake_server_test "$(CURDIR)/testfiles/fake_server_cert.pem" "$(CURDIR)/testfiles/fake_server_key.pem"
+test-fake-server: testfiles/fake_server_test fake_server_cert.pem fake_server_key.pem
+	./testfiles/fake_server_test "$(CURDIR)/fake_server_cert.pem" "$(CURDIR)/fake_server_key.pem"
 
 main: $(APP_SRCS) $(HDRS)
 	$(CXX) $(CXXFLAGS) $(APP_SRCS) -o $@.tmp $(LDLIBS)
 	mv -f $@.tmp $@
 
 clean:
-	rm -f main main.tmp paintboard_new testfiles/protocol_test testfiles/tick_selftest testfiles/board_test testfiles/replay_main testfiles/queue_test testfiles/fake_transport_test testfiles/classic_target_test testfiles/classic_scheduler_test testfiles/new_sch1122_test testfiles/new_sch1122_sonar_test testfiles/new_sch1122_repair_test testfiles/new_sch1122_paint_test testfiles/sonar_tiling_test testfiles/cli_test testfiles/alternate_scheduler_test testfiles/fake_server_test testfiles/fake_server_cert.pem testfiles/fake_server_key.pem
+	rm -f main main.tmp paintboard_new fake-server fake_server_cert.pem fake_server_key.pem testfiles/protocol_test testfiles/tick_selftest testfiles/board_test testfiles/replay_main testfiles/queue_test testfiles/fake_transport_test testfiles/classic_target_test testfiles/classic_scheduler_test testfiles/new_sch1122_test testfiles/new_sch1122_sonar_test testfiles/new_sch1122_repair_test testfiles/new_sch1122_paint_test testfiles/sonar_tiling_test testfiles/cli_test testfiles/alternate_scheduler_test testfiles/fake_server_test testfiles/fake_server_cert.pem testfiles/fake_server_key.pem

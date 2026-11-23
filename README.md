@@ -78,6 +78,9 @@ HTTPS_PROXY=http://127.0.0.1:7890 ./main --dry-run
 | `--round-cap N` / `--queue-cap N` | 生产 / 队列上限 |
 | `--repair-follow N` | 常驻声纳网格点的 repair 槽位数 |
 | `--observe` | 同时跑一条 `public=1` 观察连接 |
+| `--fake` | 连接本地独立 fake-server，默认 `127.0.0.1:18443` |
+| `--fake-host <host>` / `--fake-port <port>` | fake-server 地址/端口 |
+| `--fake-cert <file>` | 信任的 fake-server 证书，默认 `fake_server_cert.pem` |
 | `--sonar-out <file.ppm>` / `--board-out <file.ppm>` | 退出时导出声纳表 / 公共画面（后者需 `--observe`） |
 
 ### 网络与代理
@@ -138,13 +141,41 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 ### 本地假服务端
 
-v1 提供一个真实 TLS/WebSocket/zstd 的本地 `/ws?public=0` 服务端，只响应客户端，不注入竞争者：
+独立进程和自动测试两种用法。假服务端只实现 `/ws?public=0`，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；v1 不注入竞争者、不带 `SNAPSHOT`/`PUBLIC`、不断线。
+
+**独立进程**：
+
+```bash
+make fake-server        # 编译 ./fake-server，并在需要时生成自签证书
+./fake-server           # 默认监听 127.0.0.1:18443
+
+# 另一个终端
+./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
+```
+
+`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并清掉代理环境变量。默认不读 `tokens.json`：没有显式 token 时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
+
+常用参数：
+
+```bash
+# 换端口/地址
+./fake-server --port 18444 --host 127.0.0.1
+./main --fake --fake-port 18444
+
+# 换画布/冷却/证书
+./fake-server --width 32 --height 24 --cooldown-base-us 5000
+./main --fake --fake-cert /path/to/cert.pem
+```
+
+**自动测试**：
 
 ```bash
 make test-fake-server
 ```
 
-它会维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；测试显式使用 `NewSch1122`，默认 `ClassicScheduler` 不变。首次运行会生成 `testfiles/fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
+它构建 `testfiles/fake_server_test`，跑直接状态机测试和一个 NewSch1122 的 16×16 端到端场景，最终断言服务端画布逐像素等于目标图。测试显式使用 `NewSch1122`，默认 `ClassicScheduler` 不变。
+
+证书默认生成在仓库根目录：`fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
 
 后续加竞争者时有一条硬约束：**竞争者的写入只能修改服务端画布，不能作为 `TICK` 结果返回给客户端**。`TICK.results` 与客户端发送的 BATCH 记录严格一一对应（先 bind 后 paint，没有请求 id）；把外部写入插进结果队列会让客户端按 `pend_` 顺序错配，把别人的状态当成自己的绑定/绘画结果。竞争者造成的覆盖，只能像真实服务器一样通过后续声纳（以及延迟的公共画面）被客户端观察到。
 

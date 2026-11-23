@@ -13,6 +13,9 @@
 # 构建产物
 # ============================================================
 /main
+/fake-server
+/fake_server_cert.pem
+/fake_server_key.pem
 /paintboard_new
 /gettoken
 /example

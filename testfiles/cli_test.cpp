@@ -42,6 +42,18 @@ void test_unknown_and_help() {
   assert(help.help);
 }
 
+void test_fake_flag() {
+  CliResult result = parse({"paintboard_new", "--fake", "--fake-port",
+                            "18444", "--draw", "1,1,FF0000"});
+  assert(result.ok);
+  assert(result.config.fake);
+  assert(result.config.host == "127.0.0.1");
+  assert(result.config.port == "18444");
+  assert(!result.config.observe);
+  assert(!result.config.tokens.empty());
+  assert(result.config.tokens[0].group == Group::Paint);
+}
+
 void test_scheduler_flag() {
   CliResult def = parse({"paintboard_new"});
   assert(def.ok);
@@ -65,6 +77,7 @@ void test_scheduler_flag() {
 int main() {
   test_draw_and_flags();
   test_unknown_and_help();
+  test_fake_flag();
   test_scheduler_flag();
   std::puts("cli_test OK");
   return 0;
