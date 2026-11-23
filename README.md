@@ -136,6 +136,19 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 `pub_apply`、`pub_decode`、`web_test` 等独立探针的编译方式见 [`testfiles/README.md`](testfiles/README.md)。
 
+### 本地假服务端
+
+v1 提供一个真实 TLS/WebSocket/zstd 的本地 `/ws?public=0` 服务端，只响应客户端，不注入竞争者：
+
+```bash
+make test-fake-server
+```
+
+它会维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；测试显式使用 `NewSch1122`，默认 `ClassicScheduler` 不变。首次运行会生成 `testfiles/fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
+
+后续加竞争者时有一条硬约束：**竞争者的写入只能修改服务端画布，不能作为 `TICK` 结果返回给客户端**。`TICK.results` 与客户端发送的 BATCH 记录严格一一对应（先 bind 后 paint，没有请求 id）；把外部写入插进结果队列会让客户端按 `pend_` 顺序错配，把别人的状态当成自己的绑定/绘画结果。竞争者造成的覆盖，只能像真实服务器一样通过后续声纳（以及延迟的公共画面）被客户端观察到。
+
+
 仓库**不附带** `.protocol/` 抓包样本（体积达数百 MB），离线回放需要自己用脚本采集：
 
 ```bash
