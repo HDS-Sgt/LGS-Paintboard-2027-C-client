@@ -3,6 +3,7 @@
 对接 **2027 协议**的 C++20 像素画板客户端：一条连接维护公共画面（`RULES` / `SNAPSHOT` / `PUBLIC`），另一条工作连接用多组 Paint Token 通过 `BATCH` 落笔、读取 `TICK` 里的实时声纳并自动补画。
 
 > 第一次接手先读 [`docs/ONBOARDING.md`](docs/ONBOARDING.md)（10 分钟走完构建、分层和一个像素的数据流），再读 [`AGENTS.md`](AGENTS.md) 的不变量与踩坑表；换会话时看 [`HANDOFF.md`](HANDOFF.md)。
+> 只想先跑通：看 [`QUICKSTART.md`](QUICKSTART.md)（构建 → 离线自检 → 假服务端 → 线上观察/绘画）。
 
 - 公共流：`wss://<host>/ws?public=1`，维护当前画面与两层历史（`L1`/`L2`），断线用 `since` 续传。
 - 工作流：`wss://<host>/ws?public=0`，绑定槽位、发送 `BATCH`、解析 `TICK`。
@@ -141,7 +142,7 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 ### 本地假服务端
 
-想直接跑起来，看 [QUICKSTART.md](QUICKSTART.md)。独立进程和自动测试两种用法。假服务端只实现 `/ws?public=0`，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；v1 不注入竞争者、不带 `SNAPSHOT`/`PUBLIC`、不断线。
+总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端只实现 `/ws?public=0`，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；v1 不注入竞争者、不带 `SNAPSHOT`/`PUBLIC`、不断线。
 
 **独立进程**：
 

@@ -84,7 +84,7 @@ wss://<host>/ws?public=1&since=<已持有的公共版本号>
 
 ```
 docs/ONBOARDING.md  10 分钟接手页（先读这个）
-QUICKSTART.md       假服务端 + TUI 的 5 分钟快速开始（本地闭环/trace/排错）
+QUICKSTART.md       5 分钟总入口（构建/离线自检/假服务端/线上观察与绘画）
 include/paintboard/  公共接口（无 common_head.hpp 宏依赖）
   types.hpp          SlotId/Tick/Token/Group/PaintOp/TickEvent/Rules...
   config.hpp         Config/RuntimeStatus/Logger/ServerClock
@@ -121,7 +121,8 @@ websock_guide.md    websock.hpp 操作指南
 repo/ikapb/         上游仓库（2027 分支检出；本地克隆，不入库）
 .protocol/          实机抓包样本（本地数据，不入库）
 fake_server/        独立假服务端：TLS/WS/zstd、严格 BATCH、画布/画笔/冷却/声纳
-  fake_server.hpp   共用的服务端实现（无竞争者；--trace 事件 CSV + TUI 快照）
+  fake_server.hpp   共用的服务端实现（只 /ws?public=0，无 SNAPSHOT/PUBLIC、无竞争者；
+                    --trace 事件 CSV + TUI 快照）
   main.cpp          `./fake-server` 独立进程入口
   tui.cpp/tui.hpp   PDCursesMod 实时界面（--tui；q/Ctrl-C 退出，失败自动回退无界面）
 fake-server         `make fake-server` 生成的独立服务端（默认 127.0.0.1:18443）
@@ -206,6 +207,7 @@ make test       # 构建全部测试二进制（不自动运行）
 make fake-server       # 构建独立 ./fake-server（并生成根目录自签证书）
 make test-fake-server  # 假服务端测试：状态机 + NewSch1122 完整小目标
 ```
+- 从零开始时按 [QUICKSTART.md](QUICKSTART.md) 的顺序走：离线自检先全绿，再接假服务端/线上。
 - `zstd.h` 来自无 root 解包的 `.deps/zstd-dev/usr/include`（Makefile 已带 `-I`）；运行时链接系统 `libzstd.so.1`（dev 包装出来的 `.so` 软链可能不存在，别改成 `-lzstd` 后不检查）。
 - `stb_image.h` 已放在 `.deps/stb/`，由 `src/scheduler/target_builder.cpp` 相对包含，**不需要额外 `-I`**。
 - 旧单文件实现已移到 `legacy/main_legacy.cpp`，不参与构建；需要对照历史行为时直接读它，不要把新代码改回去。
