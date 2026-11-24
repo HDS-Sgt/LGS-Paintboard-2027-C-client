@@ -121,8 +121,9 @@ websock_guide.md    websock.hpp 操作指南
 repo/ikapb/         上游仓库（2027 分支检出；本地克隆，不入库）
 .protocol/          实机抓包样本（本地数据，不入库）
 fake_server/        独立假服务端：TLS/WS/zstd、严格 BATCH、画布/画笔/冷却/声纳
-  fake_server.hpp   共用的服务端实现（只 /ws?public=0，无 SNAPSHOT/PUBLIC、无竞争者；
-                    --trace 事件 CSV + TUI 快照）
+  fake_server.hpp   共用的服务端实现（/ws?public=0 工作连接 + /ws?public=1
+                    RULES/SNAPSHOT/PUBLIC 公共流，立即推送、无竞争者；
+                    每连接一线程，--trace 事件 CSV + TUI 快照）
   main.cpp          `./fake-server` 独立进程入口
   tui.cpp/tui.hpp   PDCursesMod 实时界面（--tui；q/Ctrl-C 退出，失败自动回退无界面）
 fake-server         `make fake-server` 生成的独立服务端（默认 127.0.0.1:18443）
@@ -133,7 +134,8 @@ testfiles/          探针与对拍程序；详见 testfiles/README.md
   classic_scheduler_test/new_sch1122_test/new_sch1122_paint_test/
   new_sch1122_sonar_test/new_sch1122_repair_test/sonar_tiling_test/
   cli_test/alternate_scheduler_test
-  fake_server_test.cpp  假服务端测试：直接状态机 + NewSch1122 端到端；
+  fake_server_test.cpp  假服务端测试：直接状态机 + 公共流 SNAPSHOT/PUBLIC/since
+                        补发 + 公共/工作并发 + NewSch1122 端到端；
                         服务端实现来自 fake_server/fake_server.hpp
   pub_decode/pub_apply/web_test 等探针
 pull_pub.sh         走 7890 代理拉公共画面（HTTP），失败回退直连
@@ -205,7 +207,7 @@ snap_retry.sh       快照重试（HTTP，成功后出 PPM/PNG）
 make            # 生成 ./main（src/app/main.cpp + 全部 src/）
 make test       # 构建全部测试二进制（不自动运行）
 make fake-server       # 构建独立 ./fake-server（并生成根目录自签证书）
-make test-fake-server  # 假服务端测试：状态机 + NewSch1122 完整小目标
+make test-fake-server  # 假服务端测试：状态机 + 公共流 + NewSch1122 完整小目标
 ```
 - 从零开始时按 [QUICKSTART.md](QUICKSTART.md) 的顺序走：离线自检先全绿，再接假服务端/线上。
 - `zstd.h` 来自无 root 解包的 `.deps/zstd-dev/usr/include`（Makefile 已带 `-I`）；运行时链接系统 `libzstd.so.1`（dev 包装出来的 `.so` 软链可能不存在，别改成 `-lzstd` 后不检查）。

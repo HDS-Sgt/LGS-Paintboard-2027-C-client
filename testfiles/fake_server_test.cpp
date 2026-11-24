@@ -2,6 +2,8 @@
 // 这个文件只保留直接状态机测试和 NewSch1122 端到端测试。
 #include "fake_server/fake_server.hpp"
 
+#include "net/public_client.hpp"
+#include "paintboard/board.hpp"
 #include "paintboard/config.hpp"
 #include "paintboard/engine.hpp"
 #include "paintboard/types.hpp"
@@ -14,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -128,6 +131,133 @@ void test_state_machine() {
   check(!bad_error.empty(), "malformed BATCH reports an error");
 }
 
+void wait_until(const std::function<bool()>& predicate, int timeout_ms) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate())
+      return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+void test_public_stream(const std::string& cert, const std::string& key) {
+  FakeServerConfig server_config;
+  server_config.width = 64;
+  server_config.height = 64;
+  server_config.radius = 2;
+  server_config.cooldown_base = 2000;
+  server_config.cooldown_per_px = 100;
+  server_config.max_slots = 16;
+  server_config.cert = cert;
+  server_config.key = key;
+
+  FakeServer server(server_config);
+  std::string error;
+  if (!server.start(error)) {
+    std::cerr << "public server start failed: " << error << "\n";
+    ++failures;
+    return;
+  }
+
+  // 先让快照非空，再连公共流，验证 SNAPSHOT 的颜色列。
+  Token token{};
+  token[0] = 0x31;
+  token[15] = 0x5A;
+  TickEvent event;
+  auto batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token}},
+      std::vector<Paint>{Paint{0, 5, 0xFF112233u}});
+  check(server.process_batch(batch, event, error),
+        "public fixture bind+paint accepted");
+  check(server.canvas()[5] == 0xFF112233u, "public fixture canvas set");
+
+  Config config;
+  config.host = "127.0.0.1";
+  config.port = std::to_string(server.port());
+  config.proxy.clear();
+
+  Board board;
+  RuntimeStatus status;
+  Logger log;
+  PublicClient public_client(config, board, status, log);
+  std::thread public_thread([&] { public_client.run(); });
+
+  wait_until([&] { return board.view().has_public_canvas; }, 5000);
+  check(board.view().has_public_canvas,
+        "public client applied SNAPSHOT");
+  check(board.view().rules.width == 64 && board.view().rules.height == 64,
+        "public SNAPSHOT/RULES dimensions");
+  check(board.canvas_snapshot()[5] == 0xFF112233u,
+        "public SNAPSHOT carries existing pixel");
+  check(board.since() == 1, "public SNAPSHOT version matches server");
+
+  // 公共连接保持打开时继续画：应收到 PUBLIC 增量。
+  Token token2{};
+  token2[0] = 0x32;
+  token2[15] = 0x5A;
+  batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token2}},
+      std::vector<Paint>{Paint{0, 6, 0xFF445566u}});
+  check(server.process_batch(batch, event, error),
+        "public fixture live paint accepted");
+  wait_until([&] { return board.canvas_snapshot()[6] == 0xFF445566u; }, 5000);
+  check(board.canvas_snapshot()[6] == 0xFF445566u,
+        "public PUBLIC carries live pixel");
+  check(board.since() == 2, "public PUBLIC advances version");
+
+  const Tick since_before = board.since();
+  public_client.request_stop();
+  public_thread.join();
+
+  // 断开期间画一个远下标和一个近下标，重连时带 since；服务端应补
+  // PUBLIC 而不是 SNAPSHOT，并覆盖排序 + 差值 >=255 走 dbig 的路径。
+  Token token3{};
+  token3[0] = 0x33;
+  token3[15] = 0x5A;
+  batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token3}},
+      std::vector<Paint>{Paint{0, 4000, 0xFF778899u}});
+  check(server.process_batch(batch, event, error),
+        "public fixture offline far paint accepted");
+
+  Token token4{};
+  token4[0] = 0x34;
+  token4[15] = 0x5A;
+  batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token4}},
+      std::vector<Paint>{Paint{0, 7, 0xFF99AABBu}});
+  check(server.process_batch(batch, event, error),
+        "public fixture offline near paint accepted");
+
+  PublicClient public_client2(config, board, status, log);
+  std::thread public_thread2([&] { public_client2.run(); });
+  wait_until([&] { return board.canvas_snapshot()[4000] == 0xFF778899u; }, 5000);
+  check(board.canvas_snapshot()[4000] == 0xFF778899u,
+        "public reconnect catches up far pixel");
+  check(board.canvas_snapshot()[7] == 0xFF99AABBu,
+        "public reconnect catches up near pixel");
+  check(board.since() == since_before + 2,
+        "public catch-up advances version by segment ticks");
+
+  // 补发后再来一笔，验证同一条重连上的实时推送仍然工作。
+  Token token5{};
+  token5[0] = 0x35;
+  token5[15] = 0x5A;
+  batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token5}},
+      std::vector<Paint>{Paint{0, 8, 0xFFAABBCCu}});
+  check(server.process_batch(batch, event, error),
+        "public fixture post-catchup paint accepted");
+  wait_until([&] { return board.canvas_snapshot()[8] == 0xFFAABBCCu; }, 5000);
+  check(board.canvas_snapshot()[8] == 0xFFAABBCCu,
+        "public continues live after catch-up");
+
+  public_client2.request_stop();
+  public_thread2.join();
+  server.stop();
+}
+
 void test_end_to_end(const std::string& cert, const std::string& key) {
   constexpr std::uint32_t W = 16;
   constexpr std::uint32_t H = 16;
@@ -180,6 +310,16 @@ void test_end_to_end(const std::string& cert, const std::string& key) {
     config.tokens.push_back(TokenEntry{Group::Paint, token, false});
   }
 
+  // 同时跑一条公共连接和一条工作连接，验证服务端不是“一次只能接一个”。
+  Board public_board;
+  RuntimeStatus public_status;
+  Logger public_log;
+  PublicClient public_client(config, public_board, public_status, public_log);
+  std::thread public_thread([&] { public_client.run(); });
+  wait_until([&] { return public_board.view().has_public_canvas; }, 5000);
+  check(public_board.view().has_public_canvas,
+        "end-to-end public client got SNAPSHOT");
+
   Engine engine(config);
   std::atomic<bool> finished{false};
   int rc = -1;
@@ -197,6 +337,10 @@ void test_end_to_end(const std::string& cert, const std::string& key) {
   if (!finished.load())
     engine.request_stop();
   engine_thread.join();
+  wait_until([&] { return public_board.canvas_snapshot() == expected; }, 8000);
+  const bool public_matches = public_board.canvas_snapshot() == expected;
+  public_client.request_stop();
+  public_thread.join();
   server.stop();
 
   const auto canvas = server.canvas();
@@ -210,6 +354,7 @@ void test_end_to_end(const std::string& cert, const std::string& key) {
   check(server.ok_paints() == static_cast<std::uint64_t>(W) * H,
         "exactly one OK paint per target pixel");
   check(canvas == expected, "final server canvas equals target image");
+  check(public_matches, "concurrent public stream equals target image");
 
   std::cout << "fake_server_test: bound=" << server.bind_ok()
             << " ok=" << server.ok_paints()
@@ -233,6 +378,7 @@ int main(int argc, char** argv) {
   unsetenv("IKAPB_DNS_FAMILY");
 
   test_state_machine();
+  test_public_stream(cert, key);
   test_end_to_end(cert, key);
 
   if (failures == 0) {

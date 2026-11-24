@@ -1,7 +1,8 @@
-// 独立假服务端：真实 TLS/WebSocket/zstd，仅处理 /ws?public=0。
+// 独立假服务端：真实 TLS/WebSocket/zstd，处理 /ws?public=0 和 /ws?public=1。
 //
-// v1 只响应客户端，不注入竞争者。服务端维护共享画布、每 uid 画笔、
-// 冷却、槽位绑定和声纳；测试和独立进程共用这一份实现。
+// 工作连接实现绑定/绘画/冷却/声纳；公共连接先收 RULES，再收 SNAPSHOT
+// （codec 1）和后续 PUBLIC 增量。不注入竞争者；公共流立即推送，不模拟
+// public_delay_ms。测试和独立进程共用这一份实现。
 #pragma once
 
 #include "paintboard/types.hpp"
@@ -30,7 +31,9 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -128,6 +131,8 @@ enum class TraceKind {
   PaintSlotInvalid,
   Sonar,
   TickSent,
+  SnapshotSent,
+  PublicSent,
   Error,
 };
 
@@ -145,6 +150,8 @@ inline const char* trace_kind_name(TraceKind kind) {
     case TraceKind::PaintSlotInvalid: return "PAINT_SLOT_INVALID";
     case TraceKind::Sonar: return "SONAR";
     case TraceKind::TickSent: return "TICK_SENT";
+    case TraceKind::SnapshotSent: return "SNAPSHOT_SENT";
+    case TraceKind::PublicSent: return "PUBLIC_SENT";
     case TraceKind::Error: return "ERROR";
   }
   return "UNKNOWN";
@@ -209,7 +216,9 @@ class FakeServer {
   explicit FakeServer(FakeServerConfig config)
       : config_(std::move(config)),
         slots_(config_.max_slots),
-        canvas_(static_cast<std::size_t>(config_.width) * config_.height, 0) {
+        canvas_(static_cast<std::size_t>(config_.width) * config_.height, 0),
+        l1_(static_cast<std::size_t>(config_.width) * config_.height, 0),
+        l2_(static_cast<std::size_t>(config_.width) * config_.height, 0) {
     base_mono_ = std::chrono::steady_clock::now();
     base_us_ = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -293,11 +302,28 @@ class FakeServer {
 
   void stop() {
     stop_.store(true);
-    const int fd = client_fd_.exchange(-1);
-    if (fd >= 0)
-      ::shutdown(fd, SHUT_RDWR);
+    if (listen_fd_ >= 0)
+      ::shutdown(listen_fd_, SHUT_RDWR);
     if (thread_.joinable())
       thread_.join();
+
+    std::vector<ClientWorker> clients;
+    {
+      std::lock_guard<std::mutex> lock(conns_mu_);
+      for (int fd : client_fds_)
+        ::shutdown(fd, SHUT_RDWR);
+      clients.swap(client_threads_);
+    }
+    for (ClientWorker& client : clients) {
+      if (client.thread.joinable())
+        client.thread.join();
+    }
+    {
+      std::lock_guard<std::mutex> lock(conns_mu_);
+      client_fds_.clear();
+    }
+    active_connections_.store(0);
+
     if (trace_file_.is_open())
       trace_file_.close();
     if (listen_fd_ >= 0) {
@@ -365,7 +391,7 @@ class FakeServer {
     out.ticks = ticks_;
     out.current_tick = tick_;
     out.connections = connections_;
-    out.client_connected = client_fd_.load() >= 0;
+    out.client_connected = active_connections_.load() > 0;
     out.width = config_.width;
     out.height = config_.height;
     out.radius = config_.radius;
@@ -454,8 +480,8 @@ class FakeServer {
     put32(out, 12, static_cast<std::uint32_t>(config_.tps));
     put64(out, 16, config_.cooldown_base);
     put64(out, 24, config_.cooldown_per_px);
-    put64(out, 32, 60000);
-    put64(out, 40, 1000);
+    put64(out, 32, 0); // 假服务端公共流立即推送，不模拟 public_delay_ms
+    put64(out, 40, 50);
     put32(out, 64, config_.max_slots);
     put32(out, 68, config_.max_paints);
     put32(out, 72, 128);
@@ -478,6 +504,14 @@ class FakeServer {
     std::uint32_t idx = 0;
     std::uint64_t t = 0;
   };
+
+  struct PublicChange {
+    std::uint64_t version = 0;
+    std::uint32_t idx = 0;
+    std::uint32_t color = 0;
+  };
+
+  enum class PublicSend { Ok, NeedSnapshot, Error };
 
   static std::uint64_t uid_for(const Token& token) {
     std::uint64_t hash = 1469598103934665603ull;
@@ -697,7 +731,24 @@ class FakeServer {
 
       result.status = PaintStatus::Ok;
       ++ok_paints_;
-      canvas_[paint.idx] = paint.color;
+      const std::uint32_t old = canvas_[paint.idx];
+      if (old != paint.color) {
+        const std::uint32_t h1 = l1_[paint.idx];
+        const std::uint32_t h2 = l2_[paint.idx];
+        std::uint32_t next_l2 = paint.color;
+        if (h1 != old && h1 != paint.color)
+          next_l2 = h1;
+        else if (h2 != old && h2 != paint.color)
+          next_l2 = h2;
+        l2_[paint.idx] = next_l2;
+        l1_[paint.idx] = old;
+        canvas_[paint.idx] = paint.color;
+        ++public_version_;
+        public_changes_.push_back(
+            PublicChange{public_version_, paint.idx, paint.color});
+        if (public_changes_.size() > kPublicLogLimit)
+          public_changes_.pop_front();
+      }
       brush.has = true;
       brush.idx = paint.idx;
       brush.t = now;
@@ -749,7 +800,156 @@ class FakeServer {
     return true;
   }
 
+  std::vector<std::uint8_t> encode_snapshot(
+      std::span<const std::uint32_t> cols, std::span<const std::uint32_t> l1,
+      std::span<const std::uint32_t> l2, std::uint64_t version) const {
+    const std::size_t pixels =
+        static_cast<std::size_t>(config_.width) * config_.height;
+    std::vector<std::uint8_t> out(16 + 12 * pixels, 0);
+    out[0] = 0x83;
+    out[1] = 1;
+    out[2] = 1; // codec 1：当前画面 + L1 + L2
+    put16(out, 4, config_.width);
+    put16(out, 6, config_.height);
+    put64(out, 8, version);
+    for (std::size_t i = 0; i < pixels; ++i) {
+      put32(out, 16 + 4 * i, cols[i]);
+      put32(out, 16 + 4 * pixels + 4 * i, l1[i]);
+      put32(out, 16 + 8 * pixels + 4 * i, l2[i]);
+    }
+    return out;
+  }
+
+  std::vector<std::uint8_t> encode_public(
+      std::span<const PublicChange> changes, std::uint64_t from) const {
+    std::vector<PublicChange> sorted(changes.begin(), changes.end());
+    // PUBLIC 的差分键必须非降序；同一像素重复落笔时保持版本顺序。
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [](const PublicChange& a, const PublicChange& b) {
+                       return a.idx < b.idx;
+                     });
+
+    const std::size_t n = sorted.size();
+    std::vector<std::uint8_t> deltas;
+    deltas.reserve(n);
+    std::vector<std::uint32_t> big;
+    std::uint32_t prev = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::uint32_t key = sorted[i].idx;
+      const std::uint32_t delta =
+          i == 0 ? key : (key >= prev ? key - prev : 0);
+      if (delta >= 255) {
+        deltas.push_back(255);
+        big.push_back(delta);
+      } else {
+        deltas.push_back(static_cast<std::uint8_t>(delta));
+      }
+      prev = key;
+    }
+
+    const std::size_t total =
+        36 + 8 + pad4(n) + 4 * big.size() + 4 * n;
+    std::vector<std::uint8_t> out(total, 0);
+    out[0] = 0x82;
+    out[1] = 1;
+    put16(out, 2, 32);
+    put32(out, 4, static_cast<std::uint32_t>(n));
+    put64(out, 8, from);
+    put64(out, 16, from + n);
+    put32(out, 24, 1); // 一条 PUBLIC 一个段，段内按 idx 前缀和
+    put32(out, 28, static_cast<std::uint32_t>(big.size()));
+    put32(out, 32, 0); // order=0：键就是行优先 idx
+    put32(out, 36, static_cast<std::uint32_t>(n)); // seg.tick
+    put32(out, 40, static_cast<std::uint32_t>(n)); // seg.n
+    const std::size_t dsmall_at = 44;
+    for (std::size_t i = 0; i < n; ++i)
+      out[dsmall_at + i] = deltas[i];
+    const std::size_t dbig_at = dsmall_at + pad4(n);
+    for (std::size_t i = 0; i < big.size(); ++i)
+      put32(out, dbig_at + 4 * i, big[i]);
+    const std::size_t color_at = dbig_at + 4 * big.size();
+    for (std::size_t i = 0; i < n; ++i)
+      put32(out, color_at + 4 * i, sorted[i].color);
+    return out;
+  }
+
+  bool send_snapshot(SSL* ssl, std::uint64_t& cursor) {
+    std::vector<std::uint32_t> cols;
+    std::vector<std::uint32_t> l1;
+    std::vector<std::uint32_t> l2;
+    std::uint64_t version = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cols = canvas_;
+      l1 = l1_;
+      l2 = l2_;
+      version = public_version_;
+    }
+    const auto payload = encode_snapshot(cols, l1, l2, version);
+    const auto wire = protocol::zstd_encode(payload);
+    if (!send_frame(ssl, 2, wire))
+      return false;
+    cursor = version;
+    std::lock_guard<std::mutex> lock(mu_);
+    emit_trace_locked(TraceKind::SnapshotSent, 0, 0, 0, 0, 0, payload.size(),
+                      version, config_.width, config_.height, "codec 1");
+    return true;
+  }
+
+  bool can_catch_up(std::uint64_t since) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (since == 0 || since > public_version_)
+      return false;
+    if (since == public_version_)
+      return true;
+    return !public_changes_.empty() &&
+           public_changes_.front().version <= since + 1;
+  }
+
+  PublicSend send_public_updates(SSL* ssl, std::uint64_t& cursor) {
+    std::vector<PublicChange> changes;
+    std::uint64_t version = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      version = public_version_;
+      if (cursor == version)
+        return PublicSend::Ok;
+      if (cursor > version || public_changes_.empty() ||
+          public_changes_.front().version > cursor + 1)
+        return PublicSend::NeedSnapshot;
+      for (const PublicChange& change : public_changes_) {
+        if (change.version > cursor) {
+          changes.push_back(change);
+          if (changes.size() >= 4096)
+            break;
+        }
+      }
+    }
+    if (changes.empty())
+      return PublicSend::NeedSnapshot;
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+      if (changes[i].version != cursor + 1 + i)
+        return PublicSend::NeedSnapshot;
+    }
+    const std::uint64_t to = changes.back().version;
+    const auto payload = encode_public(changes, cursor);
+    const auto wire = protocol::zstd_encode(payload);
+    if (!send_frame(ssl, 2, wire))
+      return PublicSend::Error;
+    cursor = to;
+    std::lock_guard<std::mutex> lock(mu_);
+    emit_trace_locked(TraceKind::PublicSent, 0, 0, 0, 0, 0,
+                      static_cast<std::uint64_t>(changes.size()), to, 0, 0);
+    return PublicSend::Ok;
+  }
+
   // ---------- WebSocket / TLS ----------
+
+  struct ConnState {
+    std::vector<std::uint8_t> pre;
+    std::size_t pre_pos = 0;
+    bool peer_closed = false;
+  };
 
   static bool set_timeout(int fd, int seconds, int usec) {
     timeval tv{seconds, usec};
@@ -806,13 +1006,14 @@ class FakeServer {
     return send_frame(ssl, 8, payload);
   }
 
-  bool read_exact(SSL* ssl, std::uint8_t* dst, std::size_t size) {
+  bool read_exact(SSL* ssl, ConnState& state, std::uint8_t* dst,
+                  std::size_t size) {
     while (size > 0) {
-      if (pre_pos_ < pre_.size()) {
+      if (state.pre_pos < state.pre.size()) {
         const std::size_t take =
-            std::min(size, pre_.size() - static_cast<std::size_t>(pre_pos_));
-        std::memcpy(dst, pre_.data() + pre_pos_, take);
-        pre_pos_ += take;
+            std::min(size, state.pre.size() - state.pre_pos);
+        std::memcpy(dst, state.pre.data() + state.pre_pos, take);
+        state.pre_pos += take;
         dst += take;
         size -= take;
         continue;
@@ -830,15 +1031,16 @@ class FakeServer {
         continue;
       if (error == SSL_ERROR_ZERO_RETURN ||
           (error == SSL_ERROR_SYSCALL && got == 0))
-        peer_closed_ = true;
+        state.peer_closed = true;
       return false;
     }
     return true;
   }
 
   // 返回 1=收到 Binary，0=暂无完整帧/停止，-1=错误，2=Close。
-  int read_frame(SSL* ssl, std::vector<std::uint8_t>& message) {
-    if (pre_pos_ >= pre_.size()) {
+  int read_frame(SSL* ssl, ConnState& state,
+                 std::vector<std::uint8_t>& message) {
+    if (state.pre_pos >= state.pre.size()) {
       const int fd = SSL_get_fd(ssl);
       if (SSL_pending(ssl) <= 0) {
         pollfd pfd{fd, POLLIN, 0};
@@ -851,7 +1053,7 @@ class FakeServer {
     }
 
     std::uint8_t head[2];
-    if (!read_exact(ssl, head, 2))
+    if (!read_exact(ssl, state, head, 2))
       return stop_.load() ? 0 : -1;
     const bool fin = (head[0] & 0x80) != 0;
     const std::uint8_t op = head[0] & 0x0f;
@@ -863,12 +1065,12 @@ class FakeServer {
       return -1;
     if (size == 126) {
       std::uint8_t ext[2];
-      if (!read_exact(ssl, ext, 2))
+      if (!read_exact(ssl, state, ext, 2))
         return -1;
       size = (static_cast<std::uint64_t>(ext[0]) << 8) | ext[1];
     } else if (size == 127) {
       std::uint8_t ext[8];
-      if (!read_exact(ssl, ext, 8))
+      if (!read_exact(ssl, state, ext, 8))
         return -1;
       if (ext[0] & 0x80)
         return -1;
@@ -882,10 +1084,10 @@ class FakeServer {
       return -1;
 
     std::uint8_t mask[4];
-    if (!read_exact(ssl, mask, 4))
+    if (!read_exact(ssl, state, mask, 4))
       return -1;
     std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
-    if (size > 0 && !read_exact(ssl, data.data(), data.size()))
+    if (size > 0 && !read_exact(ssl, state, data.data(), data.size()))
       return -1;
     for (std::size_t i = 0; i < data.size(); ++i)
       data[i] ^= mask[i & 3];
@@ -925,45 +1127,195 @@ class FakeServer {
     return {};
   }
 
+  struct RequestTarget {
+    bool public_stream = false;
+    std::uint64_t since = 0;
+  };
+
+  static RequestTarget parse_target(const std::string& header) {
+    RequestTarget out;
+    const std::size_t line_end = header.find("\r\n");
+    const std::string line =
+        header.substr(0, line_end == std::string::npos ? header.size()
+                                                       : line_end);
+    const std::size_t first = line.find(' ');
+    if (first == std::string::npos)
+      return out;
+    const std::size_t second = line.find(' ', first + 1);
+    if (second == std::string::npos)
+      return out;
+    const std::string path = line.substr(first + 1, second - first - 1);
+    const std::size_t question = path.find('?');
+    if (question == std::string::npos)
+      return out;
+    const std::string query = path.substr(question + 1);
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+      const std::size_t amp = query.find('&', pos);
+      const std::string pair =
+          query.substr(pos, amp == std::string::npos ? std::string::npos
+                                                    : amp - pos);
+      const std::size_t eq = pair.find('=');
+      if (eq != std::string::npos) {
+        const std::string key = pair.substr(0, eq);
+        const std::string value = pair.substr(eq + 1);
+        if (key == "public" && value == "1") {
+          out.public_stream = true;
+        } else if (key == "since") {
+          char* end = nullptr;
+          errno = 0;
+          const unsigned long long parsed =
+              std::strtoull(value.c_str(), &end, 10);
+          if (errno == 0 && end != value.c_str() && *end == '\0')
+            out.since = static_cast<std::uint64_t>(parsed);
+        }
+      }
+      if (amp == std::string::npos)
+        break;
+      pos = amp + 1;
+    }
+    return out;
+  }
+
   bool send_rules(SSL* ssl) {
     const auto payload = encode_rules();
     const auto wire = protocol::zstd_encode(payload);
     return send_frame(ssl, 2, wire);
   }
 
-  void serve_client(int fd) {
-    client_fd_.store(fd);
-    peer_closed_ = false;
+  bool serve_public(SSL* ssl, ConnState& state, std::uint64_t& cursor) {
+    while (!stop_.load()) {
+      std::vector<std::uint8_t> wire;
+      const int status = read_frame(ssl, state, wire);
+      if (status == 2)
+        return true;
+      if (status < 0) {
+        if (!stop_.load() && !state.peer_closed) {
+          std::lock_guard<std::mutex> lock(mu_);
+          set_error_locked("public WebSocket frame error");
+        }
+        return false;
+      }
+      if (status == 1) {
+        // 公共连接只读；BATCH 走工作连接。
+        send_close(ssl, 4000);
+        return false;
+      }
+      const PublicSend sent = send_public_updates(ssl, cursor);
+      if (sent == PublicSend::Error)
+        return false;
+      if (sent == PublicSend::NeedSnapshot && !send_snapshot(ssl, cursor))
+        return false;
+    }
+    return true;
+  }
+
+  bool serve_work(SSL* ssl, ConnState& state) {
+    while (!stop_.load()) {
+      std::vector<std::uint8_t> wire;
+      const int status = read_frame(ssl, state, wire);
+      if (status == 0)
+        continue;
+      if (status == 2)
+        return true;
+      if (status < 0) {
+        if (!stop_.load() && !state.peer_closed) {
+          std::lock_guard<std::mutex> lock(mu_);
+          set_error_locked("WebSocket frame error");
+        }
+        return false;
+      }
+
+      std::vector<std::uint8_t> payload;
+      try {
+        payload = protocol::zstd_decode_one(wire);
+      } catch (const std::exception& error) {
+        std::lock_guard<std::mutex> lock(mu_);
+        set_error_locked(std::string("zstd decode: ") + error.what());
+        send_close(ssl, 4000);
+        return false;
+      }
+      if (payload.size() > (1u << 20)) {
+        std::lock_guard<std::mutex> lock(mu_);
+        set_error_locked("BATCH payload exceeds 1 MiB");
+        send_close(ssl, 4002);
+        return false;
+      }
+
+      TickEvent event;
+      std::string error;
+      if (!process_batch(payload, event, error)) {
+        std::lock_guard<std::mutex> lock(mu_);
+        set_error_locked("BATCH: " + error);
+        send_close(ssl, 4000);
+        return false;
+      }
+      if (!event.results.empty()) {
+        const auto tick_payload = encode_tick(event);
+        const auto tick_wire = protocol::zstd_encode(tick_payload);
+        if (!send_frame(ssl, 2, tick_wire)) {
+          std::lock_guard<std::mutex> lock(mu_);
+          set_error_locked("failed to send TICK");
+          return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        emit_trace_locked(
+            TraceKind::TickSent, 0, 0, 0, 0, 0, 0, event.tick,
+            static_cast<std::uint32_t>(event.results.size()),
+            static_cast<std::uint32_t>(event.brushes.size()));
+      }
+    }
+    return true;
+  }
+
+  void serve_client(int fd,
+                   const std::shared_ptr<std::atomic<bool>>& done) {
+    SSL* ssl = nullptr;
+    ConnState state;
+    std::string close_detail = "client closed";
+    active_connections_.fetch_add(1);
     {
       std::lock_guard<std::mutex> lock(mu_);
       ++connections_;
       emit_trace_locked(TraceKind::ClientConnect, 0, 0, 0, 0, 0, 0, tick_,
                         0, 0, "TLS/WebSocket client accepted");
     }
-    if (!set_timeout(fd, 5, 0)) {
+    auto finish = [&]() {
+      if (ssl) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        ssl = nullptr;
+      }
+      {
+        std::lock_guard<std::mutex> lock(conns_mu_);
+        client_fds_.erase(fd);
+      }
       ::close(fd);
-      client_fd_.store(-1);
+      active_connections_.fetch_sub(1);
       std::lock_guard<std::mutex> lock(mu_);
-      set_error_locked("setsockopt timeout failed");
-      return;
+      emit_trace_locked(TraceKind::ClientDisconnect, 0, 0, 0, 0, 0, 0, tick_,
+                        0, 0, close_detail);
+      done->store(true);
+    };
+
+    if (!set_timeout(fd, 5, 0)) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        set_error_locked("setsockopt timeout failed");
+      }
+      return finish();
     }
 
-    SSL* ssl = SSL_new(context_);
-    if (!ssl) {
-      ::close(fd);
-      client_fd_.store(-1);
-      return;
-    }
+    ssl = SSL_new(context_);
+    if (!ssl)
+      return finish();
     SSL_set_fd(ssl, fd);
     if (SSL_accept(ssl) != 1) {
       if (!stop_.load()) {
         std::lock_guard<std::mutex> lock(mu_);
         set_error_locked("TLS accept: " + ssl_error_text());
       }
-      SSL_free(ssl);
-      ::close(fd);
-      client_fd_.store(-1);
-      return;
+      return finish();
     }
     set_timeout(fd, 0, 200000);
 
@@ -990,23 +1342,19 @@ class FakeServer {
         std::lock_guard<std::mutex> lock(mu_);
         set_error_locked("HTTP upgrade header not received");
       }
-      SSL_free(ssl);
-      ::close(fd);
-      client_fd_.store(-1);
-      return;
+      return finish();
     }
 
     const std::string header(raw.begin(), raw.begin() + header_end + 4);
-    pre_.assign(raw.begin() + header_end + 4, raw.end());
-    pre_pos_ = 0;
+    state.pre.assign(raw.begin() + header_end + 4, raw.end());
+    const RequestTarget target = parse_target(header);
+    close_detail = target.public_stream ? "public client closed"
+                                        : "work client closed";
     const std::string key = header_value(header, "sec-websocket-key");
     if (key.empty()) {
       std::lock_guard<std::mutex> lock(mu_);
       set_error_locked("missing Sec-WebSocket-Key");
-      SSL_free(ssl);
-      ::close(fd);
-      client_fd_.store(-1);
-      return;
+      return finish();
     }
 
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -1029,85 +1377,73 @@ class FakeServer {
     if (!ssl_write_all(ssl, reinterpret_cast<const std::uint8_t*>(response.data()),
                        response.size()) ||
         !send_rules(ssl)) {
-      std::lock_guard<std::mutex> lock(mu_);
-      set_error_locked("failed to send WebSocket upgrade/RULES");
-      SSL_free(ssl);
-      ::close(fd);
-      client_fd_.store(-1);
-      return;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        set_error_locked("failed to send WebSocket upgrade/RULES");
+      }
+      return finish();
     }
     {
       std::lock_guard<std::mutex> lock(mu_);
       emit_trace_locked(TraceKind::Rules, 0, 0, 0, 0, 0, 0, tick_,
-                        config_.width, config_.height);
+                        config_.width, config_.height,
+                        target.public_stream ? "public=1" : "public=0");
     }
 
-    while (!stop_.load()) {
-      std::vector<std::uint8_t> wire;
-      const int status = read_frame(ssl, wire);
-      if (status == 0)
-        continue;
-      if (status == 2)
-        break;
-      if (status < 0) {
-        if (!stop_.load() && !peer_closed_) {
+    if (target.public_stream) {
+      std::uint64_t cursor = 0;
+      bool caught_up = false;
+      if (target.since != 0 && can_catch_up(target.since)) {
+        cursor = target.since;
+        const PublicSend sent = send_public_updates(ssl, cursor);
+        if (sent == PublicSend::Error) {
           std::lock_guard<std::mutex> lock(mu_);
-          set_error_locked("WebSocket frame error");
+          set_error_locked("failed to send PUBLIC catch-up");
+          return finish();
         }
-        break;
+        if (sent == PublicSend::NeedSnapshot) {
+          if (!send_snapshot(ssl, cursor)) {
+            std::lock_guard<std::mutex> lock(mu_);
+            set_error_locked("failed to send SNAPSHOT");
+            return finish();
+          }
+        }
+        caught_up = true;
       }
+      if (!caught_up && !send_snapshot(ssl, cursor)) {
+        std::lock_guard<std::mutex> lock(mu_);
+        set_error_locked("failed to send SNAPSHOT");
+        return finish();
+      }
+      serve_public(ssl, state, cursor);
+    } else {
+      serve_work(ssl, state);
+    }
+    finish();
+  }
 
-      std::vector<std::uint8_t> payload;
-      try {
-        payload = protocol::zstd_decode_one(wire);
-      } catch (const std::exception& error) {
-        std::lock_guard<std::mutex> lock(mu_);
-        set_error_locked(std::string("zstd decode: ") + error.what());
-        send_close(ssl, 4000);
-        break;
-      }
-      if (payload.size() > (1u << 20)) {
-        std::lock_guard<std::mutex> lock(mu_);
-        set_error_locked("BATCH payload exceeds 1 MiB");
-        send_close(ssl, 4002);
-        break;
-      }
-
-      TickEvent event;
-      std::string error;
-      if (!process_batch(payload, event, error)) {
-        std::lock_guard<std::mutex> lock(mu_);
-        set_error_locked("BATCH: " + error);
-        send_close(ssl, 4000);
-        break;
-      }
-      if (!event.results.empty()) {
-        const auto tick_payload = encode_tick(event);
-        const auto tick_wire = protocol::zstd_encode(tick_payload);
-        if (!send_frame(ssl, 2, tick_wire)) {
-          std::lock_guard<std::mutex> lock(mu_);
-          set_error_locked("failed to send TICK");
-          break;
-        }
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          emit_trace_locked(
-              TraceKind::TickSent, 0, 0, 0, 0, 0, 0, event.tick,
-              static_cast<std::uint32_t>(event.results.size()),
-              static_cast<std::uint32_t>(event.brushes.size()));
-        }
+  void start_client(int fd) {
+    std::lock_guard<std::mutex> lock(conns_mu_);
+    if (stop_.load()) {
+      ::close(fd);
+      return;
+    }
+    // 回收已经结束的连接线程，避免长跑/反复重连时 thread 对象无限累积。
+    for (auto it = client_threads_.begin(); it != client_threads_.end();) {
+      if (it->done->load()) {
+        if (it->thread.joinable())
+          it->thread.join();
+        it = client_threads_.erase(it);
+      } else {
+        ++it;
       }
     }
-
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
-    ::close(fd);
-    client_fd_.store(-1);
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      emit_trace_locked(TraceKind::ClientDisconnect, 0, 0, 0, 0, 0, 0, tick_,
-                        0, 0, "client closed");
-    }
+    client_fds_.insert(fd);
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    ClientWorker worker;
+    worker.done = done;
+    worker.thread = std::thread([this, fd, done] { serve_client(fd, done); });
+    client_threads_.push_back(std::move(worker));
   }
 
   void run() {
@@ -1126,7 +1462,7 @@ class FakeServer {
       const int fd = ::accept(listen_fd_, nullptr, nullptr);
       if (fd < 0)
         continue;
-      serve_client(fd);
+      start_client(fd);
     }
   }
 
@@ -1136,6 +1472,10 @@ class FakeServer {
   std::map<Token, SlotId> token_slot_;
   std::map<std::uint64_t, Brush> brush_by_uid_;
   std::vector<std::uint32_t> canvas_;
+  std::vector<std::uint32_t> l1_;
+  std::vector<std::uint32_t> l2_;
+  std::uint64_t public_version_ = 0;
+  std::deque<PublicChange> public_changes_;
   std::string error_;
 
   std::uint64_t bind_ok_ = 0;
@@ -1148,6 +1488,7 @@ class FakeServer {
   std::uint64_t connections_ = 0;
 
   static constexpr std::size_t kRecentTraceLimit = 512;
+  static constexpr std::size_t kPublicLogLimit = 65536;
   std::deque<TraceEvent> recent_;
   std::ofstream trace_file_;
 
@@ -1155,14 +1496,19 @@ class FakeServer {
   std::chrono::steady_clock::time_point base_mono_{};
 
   std::atomic<bool> stop_{false};
-  std::atomic<int> client_fd_{-1};
+  std::atomic<int> active_connections_{0};
   int listen_fd_ = -1;
   std::uint16_t port_ = 0;
   SSL_CTX* context_ = nullptr;
   std::thread thread_;
 
-  std::vector<std::uint8_t> pre_;
-  std::size_t pre_pos_ = 0;
-  bool peer_closed_ = false;
+  struct ClientWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  std::mutex conns_mu_;
+  std::set<int> client_fds_;
+  std::vector<ClientWorker> client_threads_;
 };
 } // namespace paintboard::dev

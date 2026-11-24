@@ -83,6 +83,8 @@ int event_pair(TraceKind kind) {
     case TraceKind::Sonar:
     case TraceKind::BatchRecv:
     case TraceKind::TickSent:
+    case TraceKind::SnapshotSent:
+    case TraceKind::PublicSent:
       return kUiInfo;
     case TraceKind::ClientConnect:
     case TraceKind::ClientDisconnect:
@@ -195,6 +197,18 @@ std::string event_text(const TraceEvent& event, std::uint64_t started_us) {
                     "%8.3fs %-15s tick=%llu results=%u brushes=%u", t, name,
                     static_cast<unsigned long long>(event.tick), event.a,
                     event.b);
+      break;
+    case TraceKind::SnapshotSent:
+      std::snprintf(buf, sizeof(buf),
+                    "%8.3fs %-15s ver=%llu %ux%u bytes=%llu", t, name,
+                    static_cast<unsigned long long>(event.tick), event.a,
+                    event.b, static_cast<unsigned long long>(event.value));
+      break;
+    case TraceKind::PublicSent:
+      std::snprintf(buf, sizeof(buf),
+                    "%8.3fs %-15s to=%llu n=%llu", t, name,
+                    static_cast<unsigned long long>(event.tick),
+                    static_cast<unsigned long long>(event.value));
       break;
     case TraceKind::Error:
       std::snprintf(buf, sizeof(buf), "%8.3fs %-15s %s", t, name,

@@ -4,7 +4,8 @@
 //   ./fake_server
 //   ./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
 //
-// 只实现 /ws?public=0；没有 HTTP API、PUBLIC/SNAPSHOT、竞争者和断线注入。
+// 实现 /ws?public=0（绑定/绘画/TICK）和 /ws?public=1（RULES + SNAPSHOT/PUBLIC）；
+// 公共流立即推送（不模拟 public_delay_ms），没有 HTTP API、竞争者和断线注入。
 #include "fake_server/fake_server.hpp"
 #include "fake_server/tui.hpp"
 
@@ -36,7 +37,7 @@ void usage(const char* program) {
   std::puts("  --max-paints N               单 BATCH 绘画上限（默认 1024）");
   std::puts("  --cert <file>                证书（默认 fake_server_cert.pem）");
   std::puts("  --key <file>                 私钥（默认 fake_server_key.pem）");
-  std::puts("  --trace <file>               写事件 CSV（可选；会影响吞吐）");
+  std::puts("  --trace <file>               写事件 CSV（含 SNAPSHOT/PUBLIC；会影响吞吐）");
   std::puts("  --tui                        启动实时终端界面（q 退出）");
 }
 

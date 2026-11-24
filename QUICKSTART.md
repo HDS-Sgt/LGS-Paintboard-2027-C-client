@@ -89,8 +89,16 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo 'pub_apply MATCH'
 awk -F, 'NR>1 { c[$2]++ } END { for (k in c) print c[k], k }' /tmp/fake_trace.csv | sort -nr
 ```
 
-注意：假服务端只有 `public=0` 工作连接，没有 `SNAPSHOT` / `PUBLIC` 公共流；
-它的实时画面用自带 TUI（`--tui`）看。`--fake` 默认不读 `tokens.json`，自动用一个合成 token。
+假服务端同时支持 `/ws?public=0` 和 `/ws?public=1`：公共连接会先收 `RULES`，再收
+`SNAPSHOT` 和后续 `PUBLIC` 增量。想验证客户端的公共流解析，另开一个终端跑：
+
+```bash
+# 只读公共流；Ctrl-C 退出。--observe 不会自动加合成 token。
+./main --fake --observe
+```
+
+假服务端的公共流**立即推送**；线上公共流按 `public_delay_ms` 延迟（实机 60 秒），两者不要混淆。
+它的实时画面也可以直接用自带 TUI（`--tui`）看。`--fake` 默认不读 `tokens.json`，自动用一个合成 token。
 完整参数见 [README.md](README.md) 和 `./fake-server --help`。
 
 ## 4. 线上观察（只读，不用 token）

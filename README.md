@@ -142,7 +142,7 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 ### 本地假服务端
 
-总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端只实现 `/ws?public=0`，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；v1 不注入竞争者、不带 `SNAPSHOT`/`PUBLIC`、不断线。
+总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端同时实现 `/ws?public=0` 工作连接和 `/ws?public=1` 公共流：维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；公共连接先收 `RULES`，再收 `SNAPSHOT`（codec 1）和后续 `PUBLIC` 增量。公共流**立即推送**，不模拟线上 `public_delay_ms`。不注入竞争者、不断线。
 
 **独立进程**：
 
@@ -150,11 +150,14 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 make fake-server        # 编译 ./fake-server，并在需要时生成自签证书
 ./fake-server           # 默认监听 127.0.0.1:18443
 
-# 另一个终端
+# 另一个终端：工作连接
 ./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
+
+# 第三个终端：公共流观察（只读，不占工作连接）
+./main --fake --observe
 ```
 
-`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并清掉 `IKAPB_HOST_IP` / `IKAPB_DNS_FAMILY`，避免本地 host 被钉成线上 IP 或强制 IPv6 解析。`HTTPS_PROXY` / `ALL_PROXY` 保留：代理规则应让 `127.0.0.0/8` 走 `DIRECT,no-resolve`。默认不读 `tokens.json`：没有显式 token 时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
+`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并清掉 `IKAPB_HOST_IP` / `IKAPB_DNS_FAMILY`，避免本地 host 被钉成线上 IP 或强制 IPv6 解析。`HTTPS_PROXY` / `ALL_PROXY` 保留：代理规则应让 `127.0.0.0/8` 走 `DIRECT,no-resolve`。默认不读 `tokens.json`：没有显式 token 且未加 `--observe` 时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
 
 常用参数：
 
@@ -173,7 +176,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 ```
 
 `--tui` 显示监听地址、连接状态、BATCH/TICK 计数、OK/冷却/无效计数、实时速率、最近操作和画布缩略图。终端不支持 curses 时自动退回无界面模式。`--trace` 的列固定为
-`t_us,event,slot,uid,idx,color,status,value,tick,a,b,detail`：`event` 取值见 `fake_server/fake_server.hpp` 的 `TraceKind`（`RULES`/`CLIENT_CONNECT`/`BATCH_RECV`/`BIND`/`BIND_LOST`/`PAINT_OK`/`PAINT_COOLING`/`SONAR`/`TICK_SENT`/`ERROR` 等），`t_us` 与 `brush.t`、冷却值同源（服务器 UNIX 微秒）。
+`t_us,event,slot,uid,idx,color,status,value,tick,a,b,detail`：`event` 取值见 `fake_server/fake_server.hpp` 的 `TraceKind`（`RULES`/`CLIENT_CONNECT`/`BATCH_RECV`/`BIND`/`BIND_LOST`/`PAINT_OK`/`PAINT_COOLING`/`SONAR`/`TICK_SENT`/`SNAPSHOT_SENT`/`PUBLIC_SENT`/`ERROR` 等），`t_us` 与 `brush.t`、冷却值同源（服务器 UNIX 微秒）。
 
 **自动测试**：
 
@@ -181,7 +184,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 make test-fake-server
 ```
 
-它构建 `testfiles/fake_server_test`，跑直接状态机测试和一个 NewSch1122 的 16×16 端到端场景，最终断言服务端画布逐像素等于目标图。测试显式使用 `NewSch1122`，默认 `ClassicScheduler` 不变。
+它构建 `testfiles/fake_server_test`，跑直接状态机测试、公共流 `SNAPSHOT`/`PUBLIC`/带 `since` 补发测试，以及一个 NewSch1122 的 16×16 端到端场景；端到端同时开公共观察连接，最终断言服务端画布和公共流画面都逐像素等于目标图。测试显式使用 `NewSch1122`，默认 `ClassicScheduler` 不变。
 
 证书默认生成在仓库根目录：`fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
 
