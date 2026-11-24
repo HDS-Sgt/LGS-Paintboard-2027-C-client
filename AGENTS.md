@@ -84,6 +84,7 @@ wss://<host>/ws?public=1&since=<已持有的公共版本号>
 
 ```
 docs/ONBOARDING.md  10 分钟接手页（先读这个）
+QUICKSTART.md       假服务端 + TUI 的 5 分钟快速开始（本地闭环/trace/排错）
 include/paintboard/  公共接口（无 common_head.hpp 宏依赖）
   types.hpp          SlotId/Tick/Token/Group/PaintOp/TickEvent/Rules...
   config.hpp         Config/RuntimeStatus/Logger/ServerClock

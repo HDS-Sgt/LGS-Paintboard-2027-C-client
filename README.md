@@ -141,7 +141,7 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 ### 本地假服务端
 
-独立进程和自动测试两种用法。假服务端只实现 `/ws?public=0`，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；v1 不注入竞争者、不带 `SNAPSHOT`/`PUBLIC`、不断线。
+想直接跑起来，看 [QUICKSTART.md](QUICKSTART.md)。独立进程和自动测试两种用法。假服务端只实现 `/ws?public=0`，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；v1 不注入竞争者、不带 `SNAPSHOT`/`PUBLIC`、不断线。
 
 **独立进程**：
 
