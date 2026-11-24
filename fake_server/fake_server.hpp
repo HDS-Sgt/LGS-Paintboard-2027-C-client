@@ -27,9 +27,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -94,7 +97,96 @@ std::string ssl_error_text() {
   ERR_error_string_n(code, buf, sizeof(buf));
   return buf;
 }
+
+std::string csv_escape(const std::string& text) {
+  if (text.find_first_of(",\"\r\n") == std::string::npos)
+    return text;
+  std::string out = "\"";
+  for (char c : text) {
+    if (c == '"')
+      out += "\"\"";
+    else
+      out += c;
+  }
+  out += '"';
+  return out;
+}
 } // namespace
+
+// 事件 trace：TUI 的“最近操作”和离线性能统计共用这一份记录。
+// 只记录服务端真实发生的事，不记录 token 内容（uid 是 token 的稳定哈希）。
+enum class TraceKind {
+  Rules,
+  ClientConnect,
+  ClientDisconnect,
+  BatchRecv,
+  Bind,
+  Unbind,
+  BindLost,
+  PaintOk,
+  PaintCooling,
+  PaintSlotInvalid,
+  Sonar,
+  TickSent,
+  Error,
+};
+
+inline const char* trace_kind_name(TraceKind kind) {
+  switch (kind) {
+    case TraceKind::Rules: return "RULES";
+    case TraceKind::ClientConnect: return "CLIENT_CONNECT";
+    case TraceKind::ClientDisconnect: return "CLIENT_DISCONNECT";
+    case TraceKind::BatchRecv: return "BATCH_RECV";
+    case TraceKind::Bind: return "BIND";
+    case TraceKind::Unbind: return "UNBIND";
+    case TraceKind::BindLost: return "BIND_LOST";
+    case TraceKind::PaintOk: return "PAINT_OK";
+    case TraceKind::PaintCooling: return "PAINT_COOLING";
+    case TraceKind::PaintSlotInvalid: return "PAINT_SLOT_INVALID";
+    case TraceKind::Sonar: return "SONAR";
+    case TraceKind::TickSent: return "TICK_SENT";
+    case TraceKind::Error: return "ERROR";
+  }
+  return "UNKNOWN";
+}
+
+struct TraceEvent {
+  std::uint64_t t_us = 0; // 服务端 UNIX 微秒，与 brush.t / cooling 同源
+  TraceKind kind = TraceKind::Error;
+  std::uint16_t slot = 0;
+  std::uint64_t uid = 0;
+  std::uint32_t idx = 0;
+  std::uint32_t color = 0;
+  std::uint8_t status = 0;
+  std::uint64_t value = 0;
+  std::uint64_t tick = 0;
+  std::uint32_t a = 0;
+  std::uint32_t b = 0;
+  std::string detail;
+};
+
+// 给 TUI 用的一致性快照。canvas / recent 都是拷贝，调用方可以慢慢画。
+struct FakeServerSnapshot {
+  std::uint64_t now_us = 0;
+  std::uint64_t started_us = 0;
+  std::uint64_t bind_ok = 0;
+  std::uint64_t ok_paints = 0;
+  std::uint64_t cooling = 0;
+  std::uint64_t invalid_paints = 0;
+  std::uint64_t batches = 0;
+  std::uint64_t ticks = 0;
+  std::uint64_t current_tick = 0;
+  std::uint64_t connections = 0;
+  bool client_connected = false;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint16_t radius = 0;
+  std::uint32_t max_slots = 0;
+  std::uint32_t active_bindings = 0;
+  std::string error;
+  std::vector<std::uint32_t> canvas;
+  std::vector<TraceEvent> recent;
+};
 
 struct FakeServerConfig {
   std::string host = "127.0.0.1";
@@ -109,6 +201,7 @@ struct FakeServerConfig {
   std::uint32_t max_paints = 1024;
   std::string cert = "fake_server_cert.pem";
   std::string key = "fake_server_key.pem";
+  std::string trace_path; // 空 = 不写 CSV；非空时追加到文件
 };
 
 class FakeServer {
@@ -130,6 +223,17 @@ class FakeServer {
   FakeServer& operator=(const FakeServer&) = delete;
 
   bool start(std::string& error) {
+    if (!config_.trace_path.empty()) {
+      trace_file_.open(config_.trace_path,
+                       std::ios::out | std::ios::trunc);
+      if (!trace_file_) {
+        error = "open trace file failed: " + config_.trace_path;
+        return false;
+      }
+      trace_file_ << "t_us,event,slot,uid,idx,color,status,value,tick,a,b,detail\n";
+      trace_file_.flush();
+    }
+
     context_ = SSL_CTX_new(TLS_server_method());
     if (!context_) {
       error = "SSL_CTX_new: " + ssl_error_text();
@@ -194,6 +298,8 @@ class FakeServer {
       ::shutdown(fd, SHUT_RDWR);
     if (thread_.joinable())
       thread_.join();
+    if (trace_file_.is_open())
+      trace_file_.close();
     if (listen_fd_ >= 0) {
       ::close(listen_fd_);
       listen_fd_ = -1;
@@ -244,6 +350,38 @@ class FakeServer {
   std::uint64_t ticks() const {
     std::lock_guard<std::mutex> lock(mu_);
     return ticks_;
+  }
+
+  FakeServerSnapshot snapshot(std::size_t recent_limit = 64) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    FakeServerSnapshot out;
+    out.now_us = now_us();
+    out.started_us = base_us_;
+    out.bind_ok = bind_ok_;
+    out.ok_paints = ok_paints_;
+    out.cooling = cooling_;
+    out.invalid_paints = invalid_paints_;
+    out.batches = batches_;
+    out.ticks = ticks_;
+    out.current_tick = tick_;
+    out.connections = connections_;
+    out.client_connected = client_fd_.load() >= 0;
+    out.width = config_.width;
+    out.height = config_.height;
+    out.radius = config_.radius;
+    out.max_slots = config_.max_slots;
+    out.active_bindings = static_cast<std::uint32_t>(
+        std::count_if(slots_.begin(), slots_.end(),
+                      [](const Binding& slot) { return slot.used; }));
+    out.error = error_;
+    out.canvas = canvas_;
+    out.recent.reserve(std::min(recent_limit, recent_.size()));
+    const std::size_t begin = recent_.size() > recent_limit
+                                  ? recent_.size() - recent_limit
+                                  : 0;
+    for (std::size_t i = begin; i < recent_.size(); ++i)
+      out.recent.push_back(recent_[i]);
+    return out;
   }
 
   // 直接调用状态机（不经过 socket），供确定性单测使用。
@@ -368,9 +506,47 @@ class FakeServer {
       error_ = text;
   }
 
+  void emit_trace_locked(TraceKind kind, std::uint16_t slot = 0,
+                         std::uint64_t uid = 0, std::uint32_t idx = 0,
+                         std::uint32_t color = 0, std::uint8_t status = 0,
+                         std::uint64_t value = 0, std::uint64_t tick = 0,
+                         std::uint32_t a = 0, std::uint32_t b = 0,
+                         std::string detail = {}) {
+    TraceEvent event;
+    event.t_us = now_us();
+    event.kind = kind;
+    event.slot = slot;
+    event.uid = uid;
+    event.idx = idx;
+    event.color = color;
+    event.status = status;
+    event.value = value;
+    event.tick = tick;
+    event.a = a;
+    event.b = b;
+    event.detail = std::move(detail);
+
+    recent_.push_back(event);
+    if (recent_.size() > kRecentTraceLimit)
+      recent_.pop_front();
+
+    if (!trace_file_.is_open())
+      return;
+    std::ostringstream line;
+    line << event.t_us << ',' << trace_kind_name(event.kind) << ','
+         << event.slot << ',' << event.uid << ',' << event.idx << ','
+         << event.color << ',' << static_cast<unsigned>(event.status) << ','
+         << event.value << ',' << event.tick << ',' << event.a << ','
+         << event.b << ',' << csv_escape(event.detail) << '\n';
+    trace_file_ << line.str();
+    trace_file_.flush();
+  }
+
   bool process_batch_locked(std::span<const std::uint8_t> payload,
                             TickEvent& out, std::string& error) {
     auto fail = [&](const std::string& text) {
+      emit_trace_locked(TraceKind::Error, 0, 0, 0, 0, 0, 0, tick_ + 1, 0,
+                        0, text);
       error = text;
       return false;
     };
@@ -387,6 +563,8 @@ class FakeServer {
       return fail("BATCH reserved u32 not zero");
     if (nb > config_.max_slots || np > config_.max_paints)
       return fail("BATCH count exceeds RULES limits");
+    emit_trace_locked(TraceKind::BatchRecv, 0, 0, 0, 0, 0, 0, tick_ + 1,
+                      nb, np);
 
     const std::size_t slot_end = 16 + 2 * static_cast<std::size_t>(nb);
     const std::size_t token_start = pad4(slot_end);
@@ -442,6 +620,8 @@ class FakeServer {
       ++bind_ok_;
       if (zero_token(bind.token)) {
         if (slots_[bind.slot].used) {
+          emit_trace_locked(TraceKind::Unbind, bind.slot,
+                            slots_[bind.slot].uid, 0, 0, 0, 0, tick_ + 1);
           token_slot_.erase(slots_[bind.slot].token);
           slots_[bind.slot] = Binding{};
         }
@@ -449,18 +629,25 @@ class FakeServer {
         const auto used = token_slot_.find(bind.token);
         if (used != token_slot_.end() && used->second != bind.slot) {
           const SlotId old = used->second;
+          emit_trace_locked(TraceKind::BindLost, old, slots_[old].uid, 0, 0, 0,
+                            0, tick_ + 1);
           slots_[old] = Binding{};
           token_slot_.erase(used);
           event.lost.push_back(old);
         }
-        if (slots_[bind.slot].used)
+        if (slots_[bind.slot].used) {
+          emit_trace_locked(TraceKind::Unbind, bind.slot,
+                            slots_[bind.slot].uid, 0, 0, 0, 0, tick_ + 1);
           token_slot_.erase(slots_[bind.slot].token);
+        }
         Binding next;
         next.used = true;
         next.token = bind.token;
         next.uid = uid_for(bind.token);
         slots_[bind.slot] = next;
         token_slot_[bind.token] = bind.slot;
+        emit_trace_locked(TraceKind::Bind, bind.slot, next.uid, 0, 0, 0, 0,
+                          tick_ + 1);
       }
       TickResult result;
       result.status = PaintStatus::Ok;
@@ -468,13 +655,18 @@ class FakeServer {
     }
 
     std::vector<std::uint32_t> ok_indices;
+    std::vector<SlotId> ok_slots;
     ok_indices.reserve(paints.size());
+    ok_slots.reserve(paints.size());
     for (const Paint& paint : paints) {
       TickResult result;
       const Binding& bind = slots_[paint.slot];
       if (!bind.used) {
         result.status = PaintStatus::SlotInvalid;
         ++invalid_paints_;
+        emit_trace_locked(TraceKind::PaintSlotInvalid, paint.slot, 0, paint.idx,
+                          paint.color, static_cast<std::uint8_t>(result.status),
+                          0, tick_ + 1);
         event.results.push_back(result);
         continue;
       }
@@ -494,6 +686,10 @@ class FakeServer {
           result.status = PaintStatus::Cooling;
           result.value = std::min<std::uint64_t>(ready - now, 0xFFFFFFFFu);
           ++cooling_;
+          emit_trace_locked(
+              TraceKind::PaintCooling, paint.slot, bind.uid, paint.idx,
+              paint.color, static_cast<std::uint8_t>(result.status),
+              result.value, tick_ + 1);
           event.results.push_back(result);
           continue;
         }
@@ -507,6 +703,10 @@ class FakeServer {
       brush.t = now;
       event.brushes.push_back(BrushUpdate{paint.slot, paint.idx, now});
       ok_indices.push_back(paint.idx);
+      ok_slots.push_back(paint.slot);
+      emit_trace_locked(TraceKind::PaintOk, paint.slot, bind.uid, paint.idx,
+                        paint.color, static_cast<std::uint8_t>(result.status),
+                        0, tick_ + 1);
       event.results.push_back(result);
     }
 
@@ -518,8 +718,14 @@ class FakeServer {
     event.sonar.center.reserve(ok_indices.size());
     event.sonar.color.reserve(ok_indices.size() *
                               static_cast<std::size_t>(cells));
-    for (std::uint32_t idx : ok_indices) {
+    for (std::size_t oi = 0; oi < ok_indices.size(); ++oi) {
+      const std::uint32_t idx = ok_indices[oi];
       event.sonar.center.push_back(idx);
+      const SlotId slot = ok_slots[oi];
+      const std::uint64_t uid = slots_[slot].uid;
+      emit_trace_locked(TraceKind::Sonar, slot, uid, idx, 0, 0,
+                        config_.radius, tick_ + 1,
+                        static_cast<std::uint32_t>(cells));
       const std::uint32_t cx = idx % config_.width;
       const std::uint32_t cy = idx / config_.width;
       const std::int32_t radius = config_.radius;
@@ -728,6 +934,12 @@ class FakeServer {
   void serve_client(int fd) {
     client_fd_.store(fd);
     peer_closed_ = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ++connections_;
+      emit_trace_locked(TraceKind::ClientConnect, 0, 0, 0, 0, 0, 0, tick_,
+                        0, 0, "TLS/WebSocket client accepted");
+    }
     if (!set_timeout(fd, 5, 0)) {
       ::close(fd);
       client_fd_.store(-1);
@@ -824,6 +1036,11 @@ class FakeServer {
       client_fd_.store(-1);
       return;
     }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      emit_trace_locked(TraceKind::Rules, 0, 0, 0, 0, 0, 0, tick_,
+                        config_.width, config_.height);
+    }
 
     while (!stop_.load()) {
       std::vector<std::uint8_t> wire;
@@ -872,6 +1089,13 @@ class FakeServer {
           set_error_locked("failed to send TICK");
           break;
         }
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          emit_trace_locked(
+              TraceKind::TickSent, 0, 0, 0, 0, 0, 0, event.tick,
+              static_cast<std::uint32_t>(event.results.size()),
+              static_cast<std::uint32_t>(event.brushes.size()));
+        }
       }
     }
 
@@ -879,6 +1103,11 @@ class FakeServer {
     SSL_free(ssl);
     ::close(fd);
     client_fd_.store(-1);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      emit_trace_locked(TraceKind::ClientDisconnect, 0, 0, 0, 0, 0, 0, tick_,
+                        0, 0, "client closed");
+    }
   }
 
   void run() {
@@ -916,6 +1145,11 @@ class FakeServer {
   std::uint64_t batches_ = 0;
   std::uint64_t ticks_ = 0;
   std::uint64_t tick_ = 0;
+  std::uint64_t connections_ = 0;
+
+  static constexpr std::size_t kRecentTraceLimit = 512;
+  std::deque<TraceEvent> recent_;
+  std::ofstream trace_file_;
 
   std::uint64_t base_us_ = 0;
   std::chrono::steady_clock::time_point base_mono_{};

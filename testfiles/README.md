@@ -19,8 +19,10 @@ make test
 独立假服务端在仓库根目录的 `fake_server/`，源码不属于 testfiles：
 
 ```bash
-make fake-server       # 生成 ./fake-server 和根目录自签证书
+make fake-server       # 生成 ./fake-server 和根目录自签证书（会先编译 .deps/PDCursesMod）
 ./fake-server          # 默认 127.0.0.1:18443
+./fake-server --tui    # 实时终端界面，q / Ctrl-C 退出
+./fake-server --trace /tmp/fake_trace.csv   # 事件 CSV
 ./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
 ```
 

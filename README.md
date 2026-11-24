@@ -165,7 +165,16 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 # 换画布/冷却/证书
 ./fake-server --width 32 --height 24 --cooldown-base-us 5000
 ./main --fake --fake-cert /path/to/cert.pem
+
+# 实时终端界面（q / Ctrl-C 退出）；PDCursesMod 随仓库放在 .deps/，make 自动编译
+./fake-server --tui
+
+# 事件 CSV：TUI“最近操作”和离线统计共用这一份记录（每行 flush，会影响吞吐）
+./fake-server --trace /tmp/fake_trace.csv
 ```
+
+`--tui` 显示监听地址、连接状态、BATCH/TICK 计数、OK/冷却/无效计数、实时速率、最近操作和画布缩略图。终端不支持 curses 时自动退回无界面模式。`--trace` 的列固定为
+`t_us,event,slot,uid,idx,color,status,value,tick,a,b,detail`：`event` 取值见 `fake_server/fake_server.hpp` 的 `TraceKind`（`RULES`/`CLIENT_CONNECT`/`BATCH_RECV`/`BIND`/`BIND_LOST`/`PAINT_OK`/`PAINT_COOLING`/`SONAR`/`TICK_SENT`/`ERROR` 等），`t_us` 与 `brush.t`、冷却值同源（服务器 UNIX 微秒）。
 
 **自动测试**：
 

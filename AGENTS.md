@@ -113,14 +113,16 @@ common_head.hpp     旧宏板子（$d/u$d/_Str/rep/...；仅 legacy 与少量工
 tokens.example.json token 配置模板；复制为 tokens.json 后填真实 token（已忽略）
 .deps/stb/          stb_image.h（target_builder.cpp 相对路径包含，无需 -I）
 .deps/zstd-dev/     zstd.h（无 root 解包）
+.deps/PDCursesMod-4.5.4/  PDCursesMod VT 端口源码（fake-server --tui 用；Makefile 自动编译出 vt/libpdcurses.a）
 ikapb_protocol.md   2027 逐字节偏移表
 ikapb_impl_guide.md 2027 客户端实现手册（§12 旧单文件结构，§13 调度策略）
 websock_guide.md    websock.hpp 操作指南
 repo/ikapb/         上游仓库（2027 分支检出；本地克隆，不入库）
 .protocol/          实机抓包样本（本地数据，不入库）
 fake_server/        独立假服务端：TLS/WS/zstd、严格 BATCH、画布/画笔/冷却/声纳
-  fake_server.hpp   共用的服务端实现（无竞争者）
+  fake_server.hpp   共用的服务端实现（无竞争者；--trace 事件 CSV + TUI 快照）
   main.cpp          `./fake-server` 独立进程入口
+  tui.cpp/tui.hpp   PDCursesMod 实时界面（--tui；q/Ctrl-C 退出，失败自动回退无界面）
 fake-server         `make fake-server` 生成的独立服务端（默认 127.0.0.1:18443）
 testfiles/          探针与对拍程序；详见 testfiles/README.md
   replay_main.cpp   离线回放：Board + 协议层，快照/增量 → PPM

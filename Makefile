@@ -1,8 +1,10 @@
 .DEFAULT_GOAL := all
 
 CXX ?= g++
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -I. -Iinclude -Isrc -I.deps/zstd-dev/usr/include
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -I. -Iinclude -Isrc -I.deps/zstd-dev/usr/include -I.deps/PDCursesMod-4.5.4
 LDLIBS = -lssl -lcrypto -pthread /lib/x86_64-linux-gnu/libzstd.so.1
+PDCURSES_DIR = .deps/PDCursesMod-4.5.4
+PDCURSES_LIB = $(PDCURSES_DIR)/vt/libpdcurses.a
 
 PROTO_SRCS = src/protocol/wire.cpp src/base/log.cpp src/base/clock.cpp
 BOARD_SRCS = src/board/board.cpp $(PROTO_SRCS)
@@ -144,8 +146,13 @@ fake_server_key.pem: fake_server_cert.pem
 		-subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1"
 
 # 产物叫 fake-server，避免和源码目录 fake_server/ 冲突。
-fake-server: fake_server/main.cpp fake_server/fake_server.hpp $(PROTO_SRCS) $(HDRS)
-	$(CXX) $(CXXFLAGS) fake_server/main.cpp $(PROTO_SRCS) -o $@ $(LDLIBS)
+$(PDCURSES_LIB):
+	+$(MAKE) -C $(PDCURSES_DIR)/vt
+
+fake-server: fake_server/main.cpp fake_server/tui.cpp fake_server/fake_server.hpp \
+		fake_server/tui.hpp $(PROTO_SRCS) $(HDRS) $(PDCURSES_LIB)
+	$(CXX) $(CXXFLAGS) fake_server/main.cpp fake_server/tui.cpp $(PROTO_SRCS) \
+		-o $@ $(LDLIBS) $(PDCURSES_LIB) -lm
 
 fake-server: fake_server_cert.pem fake_server_key.pem
 
@@ -161,4 +168,5 @@ main: $(APP_SRCS) $(HDRS)
 	mv -f $@.tmp $@
 
 clean:
+	-$(MAKE) -C $(PDCURSES_DIR)/vt clean
 	rm -f main main.tmp paintboard_new fake-server fake_server_cert.pem fake_server_key.pem testfiles/protocol_test testfiles/tick_selftest testfiles/board_test testfiles/replay_main testfiles/queue_test testfiles/fake_transport_test testfiles/classic_target_test testfiles/classic_scheduler_test testfiles/new_sch1122_test testfiles/new_sch1122_sonar_test testfiles/new_sch1122_repair_test testfiles/new_sch1122_paint_test testfiles/sonar_tiling_test testfiles/cli_test testfiles/alternate_scheduler_test testfiles/fake_server_test testfiles/fake_server_cert.pem testfiles/fake_server_key.pem

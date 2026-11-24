@@ -6,6 +6,7 @@
 //
 // 只实现 /ws?public=0；没有 HTTP API、PUBLIC/SNAPSHOT、竞争者和断线注入。
 #include "fake_server/fake_server.hpp"
+#include "fake_server/tui.hpp"
 
 #include <csignal>
 #include <cstdio>
@@ -35,6 +36,8 @@ void usage(const char* program) {
   std::puts("  --max-paints N               单 BATCH 绘画上限（默认 1024）");
   std::puts("  --cert <file>                证书（默认 fake_server_cert.pem）");
   std::puts("  --key <file>                 私钥（默认 fake_server_key.pem）");
+  std::puts("  --trace <file>               写事件 CSV（可选；会影响吞吐）");
+  std::puts("  --tui                        启动实时终端界面（q 退出）");
 }
 
 bool parse_u32(const char* text, std::uint32_t& out) {
@@ -74,6 +77,7 @@ int main(int argc, char** argv) {
 
   FakeServerConfig config;
   config.port = 18443;
+  bool use_tui = false;
 
   for (int i = 1; i < argc; ++i) {
     const char* arg = argv[i];
@@ -163,6 +167,12 @@ int main(int argc, char** argv) {
       const char* value = need(arg);
       if (!value) return 2;
       config.key = value;
+    } else if (!std::strcmp(arg, "--trace")) {
+      const char* value = need(arg);
+      if (!value) return 2;
+      config.trace_path = value;
+    } else if (!std::strcmp(arg, "--tui")) {
+      use_tui = true;
     } else {
       std::fprintf(stderr, "unknown option: %s\n", arg);
       usage(argv[0]);
@@ -192,17 +202,30 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::printf("fake_server listening %s:%u\n", config.host.c_str(),
-              static_cast<unsigned>(server.port()));
-  std::printf("cert=%s key=%s\n", config.cert.c_str(), config.key.c_str());
-  std::printf("connect with: ./main --fake%s\n",
-              config.port == 18443 ? "" : " --fake-port <this port>");
-  std::fflush(stdout);
+  if (use_tui) {
+    FakeServerConfig view = config;
+    view.port = server.port();
+    if (!run_tui(server, view, g_stop)) {
+      std::fprintf(stderr, "TUI failed, falling back to headless mode\n");
+      use_tui = false;
+    }
+  }
 
-  while (!g_stop) {
-    if (server.has_error())
-      break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (!use_tui) {
+    std::printf("fake_server listening %s:%u\n", config.host.c_str(),
+                static_cast<unsigned>(server.port()));
+    std::printf("cert=%s key=%s\n", config.cert.c_str(), config.key.c_str());
+    if (!config.trace_path.empty())
+      std::printf("trace=%s\n", config.trace_path.c_str());
+    std::printf("connect with: ./main --fake%s\n",
+                config.port == 18443 ? "" : " --fake-port <this port>");
+    std::fflush(stdout);
+
+    while (!g_stop) {
+      if (server.has_error())
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
   }
 
   server.stop();

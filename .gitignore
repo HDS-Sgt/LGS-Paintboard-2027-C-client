@@ -53,6 +53,7 @@ Release/
 # 第三方依赖：只保留编译需要的头文件
 # ============================================================
 /.deps/*.deb
+/PDCursesMod-*.zip
 /.deps/zstd-dev/usr/lib/
 /.deps/zstd-dev/usr/share/
 
