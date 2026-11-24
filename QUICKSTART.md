@@ -53,39 +53,39 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo 'pub_apply MATCH'
 
 ## 3. 本地假服务端（不需要 token，不联网）
 
-这是验证协议 / 调度器最快的闭环。**终端 A** 起服务端：
+这是验证协议 / 调度器最快的闭环，**一个 fake-server 进程就够**。**终端 A**：
 
 ```bash
-./fake-server --tui
+# --tui 和 --trace 都是同一个进程的选项，可以一起给
+./fake-server --tui --width 32 --height 32 --trace /tmp/fake_trace.csv
 ```
 
-**终端 B** 画一个像素：
+**终端 B**：
 
 ```bash
+# 单像素
 ./main --fake --draw 4,4,FF0000 --limit 1
-```
 
-预期在终端 B 看到 `RULES 16x16`、`bind settled: 1/1`、`painted=1`；
-终端 A 的 TUI 出现 `CLIENT_CONNECT` / `BIND` / `PAINT_OK`，画布上出现红点。
-按 `q` 退出 TUI（没有 TTY 时自动回退无界面模式）。
-
-画一张目标图（画布默认 16×16，`target_20.png` 需要放大到 32×32）：
-
-```bash
-# 终端 A
-./fake-server --tui --width 32 --height 32
-
-# 终端 B：用实验调度器完整画一遍
+# 整图：用实验调度器完整画一遍（target_20 需要 32×32 画布）
 ./main --fake --scheduler newsch1122 --image target_20.png --offset 0,0
 ```
 
-需要事件流水时加 `--trace`（CSV 每行 flush，吞吐敏感时别开）：
+预期在终端 B 看到 `RULES 32x32`、`bind settled: 1/1`、`painted=1` / `painted=600`；
+终端 A 的 TUI 出现 `CLIENT_CONNECT` / `BIND` / `PAINT_OK`，画布上出现对应像素。
+按 `q` 退出 TUI（没有 TTY 时自动回退无界面模式）。
+
+`--tui` 和 `--trace` **不是两次启动**：它们都是 `./fake-server` 的选项，可以同时出现在一条命令里。
+只想要其中一种时去掉另一个参数即可。**不要为同一个端口再起第二个 `fake-server`**；
+要并行测试就换端口：
 
 ```bash
-# 终端 A
-./fake-server --trace /tmp/fake_trace.csv
+./fake-server --tui --port 18444
+./main --fake --fake-port 18444 --draw 0,0,00FF00 --limit 1
+```
 
-# 终端 B：先跑上面的 --fake 绘画，再统计
+统计 trace（服务端可以继续跑，CSV 每行 flush）：
+
+```bash
 awk -F, 'NR>1 { c[$2]++ } END { for (k in c) print c[k], k }' /tmp/fake_trace.csv | sort -nr
 ```
 
