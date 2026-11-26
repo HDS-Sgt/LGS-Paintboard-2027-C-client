@@ -147,7 +147,7 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 ### 本地假服务端
 
-总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端同时实现 `/ws?public=0` 工作连接和 `/ws?public=1` 公共流：维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；公共连接先收 `RULES`，再收 `SNAPSHOT`（codec 1）和后续 `PUBLIC` 增量。公共流**立即推送**，不模拟线上 `public_delay_ms`。不注入竞争者、不断线。
+总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端同时实现 `/ws?public=0` 工作连接和 `/ws?public=1` 公共流：维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；公共连接先收 `RULES`，再收 `SNAPSHOT`（codec 1）和后续 `PUBLIC` 增量。公共流**立即推送**，不模拟线上 `public_delay_ms`。不注入竞争者、不断线。可选的 `--frame-port` 另开一个只监听 `127.0.0.1` 的只读 BMP 看图端点，不参与协议。
 
 **独立进程**：
 
@@ -178,10 +178,17 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 # 实时终端界面 + 事件 CSV（两者可同时开，q / Ctrl-C 退出；
 # PDCursesMod 随仓库放在 .deps/，make 自动编译；CSV 每行 flush，会影响吞吐）
 ./fake-server --tui --trace /tmp/fake_trace.csv
+
+# 可选的本地看图页面：只监听 127.0.0.1，返回当前画布 BMP
+./fake-server --frame-port 18444
+# 浏览器打开 http://127.0.0.1:18444/
+# 或直接取图：http://127.0.0.1:18444/frame.bmp?scale=2
 ```
 
 `--tui` 显示监听地址、连接状态、BATCH/TICK 计数、OK/冷却/无效计数、实时速率、最近操作和画布缩略图。终端不支持 curses 时自动退回无界面模式。`--trace` 的列固定为
 `t_us,event,slot,uid,idx,color,status,value,tick,a,b,detail`：`event` 取值见 `fake_server/fake_server.hpp` 的 `TraceKind`（`RULES`/`CLIENT_CONNECT`/`BATCH_RECV`/`BIND`/`BIND_LOST`/`PAINT_OK`/`PAINT_COOLING`/`SONAR`/`TICK_SENT`/`SNAPSHOT_SENT`/`PUBLIC_SENT`/`ERROR` 等），`t_us` 与 `brush.t`、冷却值同源（服务器 UNIX 微秒）。
+
+`--frame-port N` 是给人看的调试接口：只绑定 `127.0.0.1`，`GET /` 返回每秒自动刷新的页面，`GET /frame.bmp` 返回 24-bit BMP，`?scale=N`（1–16）做最近邻缩小；`--frame-port 0` 用临时端口并打印实际地址。它和 TLS/WebSocket 的 `public=1` 完全独立，不能用来验证 `SNAPSHOT`/`PUBLIC` 解析，也不能通过它绘画。
 
 **自动测试**：
 

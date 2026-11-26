@@ -209,6 +209,8 @@ struct FakeServerConfig {
   std::string cert = "fake_server_cert.pem";
   std::string key = "fake_server_key.pem";
   std::string trace_path; // 空 = 不写 CSV；非空时追加到文件
+  bool frame_enabled = false;   // 可选的本地只读看图端点
+  std::uint16_t frame_port = 0; // 0 = 临时端口（仅 frame_enabled 时）
 };
 
 class FakeServer {
@@ -296,7 +298,12 @@ class FakeServer {
       return false;
     }
 
+    if (config_.frame_enabled && !start_frame_listener(error))
+      return false;
+
     thread_ = std::thread([this] { run(); });
+    if (frame_listen_fd_ >= 0)
+      frame_thread_ = std::thread([this] { run_frame_server(); });
     return true;
   }
 
@@ -304,8 +311,12 @@ class FakeServer {
     stop_.store(true);
     if (listen_fd_ >= 0)
       ::shutdown(listen_fd_, SHUT_RDWR);
+    if (frame_listen_fd_ >= 0)
+      ::shutdown(frame_listen_fd_, SHUT_RDWR);
     if (thread_.joinable())
       thread_.join();
+    if (frame_thread_.joinable())
+      frame_thread_.join();
 
     std::vector<ClientWorker> clients;
     {
@@ -330,6 +341,10 @@ class FakeServer {
       ::close(listen_fd_);
       listen_fd_ = -1;
     }
+    if (frame_listen_fd_ >= 0) {
+      ::close(frame_listen_fd_);
+      frame_listen_fd_ = -1;
+    }
     if (context_) {
       SSL_CTX_free(context_);
       context_ = nullptr;
@@ -337,6 +352,7 @@ class FakeServer {
   }
 
   std::uint16_t port() const { return port_; }
+  std::uint16_t frame_port() const { return frame_port_; }
 
   std::string error() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -943,6 +959,279 @@ class FakeServer {
     return PublicSend::Ok;
   }
 
+  // ---------- Optional plain-HTTP frame endpoint ----------
+  // 只监听 127.0.0.1，返回当前画布的 24-bit BMP；用于本地浏览器看图，
+  // 不参与 2027 协议，也不能通过它绘画。
+
+  bool start_frame_listener(std::string& error) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      error = "frame socket failed";
+      return false;
+    }
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(config_.frame_port);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      const int saved = errno;
+      ::close(fd);
+      error = "frame bind 127.0.0.1 failed: " + std::string(std::strerror(saved));
+      return false;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+      const int saved = errno;
+      ::close(fd);
+      error = "frame getsockname failed: " + std::string(std::strerror(saved));
+      return false;
+    }
+    frame_port_ = ntohs(addr.sin_port);
+    if (::listen(fd, 8) != 0) {
+      const int saved = errno;
+      ::close(fd);
+      error = "frame listen failed: " + std::string(std::strerror(saved));
+      return false;
+    }
+    frame_listen_fd_ = fd;
+    return true;
+  }
+
+  static bool plain_send_all(int fd, const void* data, std::size_t size) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    while (size > 0) {
+      const ssize_t wrote = ::send(fd, p, size, MSG_NOSIGNAL);
+      if (wrote > 0) {
+        p += wrote;
+        size -= static_cast<std::size_t>(wrote);
+        continue;
+      }
+      if (wrote < 0 && errno == EINTR)
+        continue;
+      return false;
+    }
+    return true;
+  }
+
+  static bool send_http_response(int fd, const std::string& status,
+                                 const std::string& content_type,
+                                 std::span<const std::uint8_t> body,
+                                 std::uint64_t version) {
+    std::string head = "HTTP/1.1 " + status + "\r\n";
+    head += "Content-Type: " + content_type + "\r\n";
+    head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    head += "Cache-Control: no-store\r\n";
+    head += "X-Board-Version: " + std::to_string(version) + "\r\n";
+    head += "Connection: close\r\n\r\n";
+    return plain_send_all(fd, head.data(), head.size()) &&
+           (body.empty() || plain_send_all(fd, body.data(), body.size()));
+  }
+
+  static void send_http_text(int fd, const std::string& status,
+                             const std::string& text,
+                             std::uint64_t version = 0) {
+    const auto body = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
+    send_http_response(fd, status, "text/plain; charset=utf-8", body,
+                       version);
+  }
+
+  static unsigned query_scale(const std::string& query) {
+    constexpr const char* kKey = "scale=";
+    std::size_t pos = 0;
+    while (pos <= query.size()) {
+      const std::size_t end = query.find('&', pos);
+      const std::string part =
+          query.substr(pos, end == std::string::npos ? std::string::npos
+                                                    : end - pos);
+      if (part.rfind(kKey, 0) == 0) {
+        char* tail = nullptr;
+        const char* text = part.c_str() + std::strlen(kKey);
+        const unsigned long value = std::strtoul(text, &tail, 10);
+        if (tail && *tail == '\0' && value >= 1 && value <= 16)
+          return static_cast<unsigned>(value);
+        return 1;
+      }
+      if (end == std::string::npos)
+        break;
+      pos = end + 1;
+    }
+    return 1;
+  }
+
+  static const char* frame_html() {
+    return R"HTML(<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>fake-server frame</title>
+<style>
+  body { background:#15171a; color:#d8dee9; font:14px system-ui,sans-serif;
+         margin:1.25rem; }
+  h1 { font-size:1rem; font-weight:600; margin:0 0 .75rem; }
+  .bar { display:flex; gap:.5rem; align-items:center; margin-bottom:.75rem; }
+  button { background:#2b3038; color:inherit; border:1px solid #3c4350;
+           border-radius:4px; padding:.25rem .6rem; cursor:pointer; }
+  button:hover { background:#363d48; }
+  img { image-rendering:pixelated; max-width:100%; border:1px solid #3c4350;
+        background:#000; }
+</style>
+<h1>fake-server 当前画布</h1>
+<div class="bar">
+  <span>缩放</span>
+  <button onclick="setScale(1)">1x</button>
+  <button onclick="setScale(2)">2x</button>
+  <button onclick="setScale(4)">4x</button>
+  <span id="status">每秒刷新</span>
+</div>
+<img id="frame" alt="current canvas">
+<script>
+  const img = document.getElementById('frame');
+  let scale = 2;
+  function tick() {
+    img.src = '/frame.bmp?scale=' + scale + '&t=' + Date.now();
+  }
+  function setScale(v) { scale = v; tick(); }
+  tick();
+  setInterval(tick, 1000);
+</script>
+</html>)HTML";
+  }
+
+  std::vector<std::uint8_t> frame_bmp(unsigned scale,
+                                      std::uint64_t& version) const {
+    scale = std::max(1u, std::min(scale, 16u));
+    std::vector<std::uint32_t> canvas;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      canvas = canvas_;
+      version = public_version_;
+    }
+    const std::uint32_t w = config_.width;
+    const std::uint32_t h = config_.height;
+    if (w == 0 || h == 0 || canvas.size() < static_cast<std::size_t>(w) * h)
+      return {};
+    const std::uint32_t ow = (w + scale - 1) / scale;
+    const std::uint32_t oh = (h + scale - 1) / scale;
+    if (static_cast<std::uint64_t>(ow) * oh > 16ull * 1024 * 1024)
+      return {};
+    const std::size_t stride =
+        (static_cast<std::size_t>(ow) * 3 + 3) & ~std::size_t(3);
+    const std::size_t total = 54 + stride * oh;
+    std::vector<std::uint8_t> bmp(total, 0);
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    put32(bmp, 2, static_cast<std::uint32_t>(total));
+    put32(bmp, 10, 54);
+    put32(bmp, 14, 40);
+    put32(bmp, 18, ow);
+    put32(bmp, 22, oh); // 正高度：行从下往上写
+    put16(bmp, 26, 1);
+    put16(bmp, 28, 24);
+    put32(bmp, 34, static_cast<std::uint32_t>(stride * oh));
+    put32(bmp, 38, 2835);
+    put32(bmp, 42, 2835);
+    for (std::uint32_t y = 0; y < oh; ++y) {
+      const std::uint32_t sy =
+          std::min<std::uint32_t>(y * scale, h - 1);
+      const std::size_t row =
+          54 + static_cast<std::size_t>(oh - 1 - y) * stride;
+      for (std::uint32_t x = 0; x < ow; ++x) {
+        const std::uint32_t sx =
+            std::min<std::uint32_t>(x * scale, w - 1);
+        const std::uint32_t color =
+            canvas[static_cast<std::size_t>(sy) * w + sx];
+        const std::size_t p = row + static_cast<std::size_t>(x) * 3;
+        bmp[p] = static_cast<std::uint8_t>((color >> 16) & 0xFF); // B
+        bmp[p + 1] = static_cast<std::uint8_t>((color >> 8) & 0xFF); // G
+        bmp[p + 2] = static_cast<std::uint8_t>(color & 0xFF);        // R
+      }
+    }
+    return bmp;
+  }
+
+  void handle_frame_client(int fd) {
+    std::string request;
+    char buf[2048];
+    while (request.size() < 16384 &&
+           request.find("\r\n\r\n") == std::string::npos) {
+      const ssize_t got = ::recv(fd, buf, sizeof(buf), 0);
+      if (got <= 0)
+        return;
+      request.append(buf, static_cast<std::size_t>(got));
+    }
+    const std::size_t line_end = request.find("\r\n");
+    if (line_end == std::string::npos) {
+      send_http_text(fd, "400 Bad Request", "bad request\n");
+      return;
+    }
+    std::istringstream line_stream(request.substr(0, line_end));
+    std::string method, target, http_version;
+    if (!(line_stream >> method >> target >> http_version)) {
+      send_http_text(fd, "400 Bad Request", "bad request\n");
+      return;
+    }
+    if (method != "GET") {
+      send_http_text(fd, "405 Method Not Allowed", "only GET is supported\n");
+      return;
+    }
+    const std::size_t question = target.find('?');
+    const std::string path = target.substr(0, question);
+    const std::string query =
+        question == std::string::npos ? std::string() : target.substr(question + 1);
+
+    if (path == "/" || path == "/index.html") {
+      const std::string html = frame_html();
+      const auto body = std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(html.data()), html.size());
+      send_http_response(fd, "200 OK", "text/html; charset=utf-8", body, 0);
+      return;
+    }
+    if (path == "/frame.bmp") {
+      std::uint64_t version = 0;
+      const std::vector<std::uint8_t> bmp = frame_bmp(query_scale(query), version);
+      if (bmp.empty()) {
+        send_http_text(fd, "413 Payload Too Large", "frame too large\n");
+        return;
+      }
+      send_http_response(fd, "200 OK", "image/bmp", bmp, version);
+      return;
+    }
+    if (path == "/favicon.ico") {
+      send_http_text(fd, "204 No Content", "");
+      return;
+    }
+    send_http_text(fd, "404 Not Found", "not found\n");
+  }
+
+  void run_frame_server() {
+    while (!stop_.load() && !has_error()) {
+      pollfd pfd{frame_listen_fd_, POLLIN, 0};
+      const int ready = ::poll(&pfd, 1, 50);
+      if (ready < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      if (ready == 0)
+        continue;
+      const int fd = ::accept(frame_listen_fd_, nullptr, nullptr);
+      if (fd < 0) {
+        if (errno == EINTR)
+          continue;
+        if (stop_.load())
+          break;
+        continue;
+      }
+      if (set_timeout(fd, 2, 0))
+        handle_frame_client(fd);
+      ::close(fd);
+    }
+  }
+
   // ---------- WebSocket / TLS ----------
 
   struct ConnState {
@@ -1501,6 +1790,9 @@ class FakeServer {
   std::uint16_t port_ = 0;
   SSL_CTX* context_ = nullptr;
   std::thread thread_;
+  int frame_listen_fd_ = -1;
+  std::uint16_t frame_port_ = 0;
+  std::thread frame_thread_;
 
   struct ClientWorker {
     std::thread thread;

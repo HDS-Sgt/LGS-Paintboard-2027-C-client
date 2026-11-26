@@ -9,7 +9,11 @@
 #include "paintboard/types.hpp"
 #include "protocol/wire.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -258,6 +262,149 @@ void test_public_stream(const std::string& cert, const std::string& key) {
   server.stop();
 }
 
+bool http_get(std::uint16_t port, const std::string& path,
+              std::string& response) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return false;
+  timeval timeout{2, 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  const std::string request = "GET " + path +
+      " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  std::size_t sent = 0;
+  while (sent < request.size()) {
+    const ssize_t n =
+        ::send(fd, request.data() + sent, request.size() - sent, 0);
+    if (n <= 0) {
+      ::close(fd);
+      return false;
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+  char buf[4096];
+  response.clear();
+  while (true) {
+    const ssize_t got = ::recv(fd, buf, sizeof(buf), 0);
+    if (got > 0) {
+      response.append(buf, static_cast<std::size_t>(got));
+      continue;
+    }
+    break;
+  }
+  ::close(fd);
+  return !response.empty();
+}
+
+std::uint32_t bmp_u32(const std::string& bmp, std::size_t off) {
+  return static_cast<std::uint32_t>(
+             static_cast<unsigned char>(bmp[off])) |
+         (static_cast<std::uint32_t>(
+              static_cast<unsigned char>(bmp[off + 1])) << 8) |
+         (static_cast<std::uint32_t>(
+              static_cast<unsigned char>(bmp[off + 2])) << 16) |
+         (static_cast<std::uint32_t>(
+              static_cast<unsigned char>(bmp[off + 3])) << 24);
+}
+
+void test_frame_endpoint(const std::string& cert, const std::string& key) {
+  FakeServerConfig server_config;
+  server_config.width = 4;
+  server_config.height = 3;
+  server_config.radius = 1;
+  server_config.cooldown_base = 2000;
+  server_config.cooldown_per_px = 100;
+  server_config.max_slots = 4;
+  server_config.cert = cert;
+  server_config.key = key;
+  server_config.frame_enabled = true;
+  server_config.frame_port = 0;
+
+  FakeServer server(server_config);
+  std::string error;
+  if (!server.start(error)) {
+    std::cerr << "frame server start failed: " << error << "\n";
+    ++failures;
+    return;
+  }
+  check(server.frame_port() != 0, "frame listener picks an ephemeral port");
+
+  Token token0{};
+  token0[0] = 0x41;
+  token0[15] = 0x5A;
+  Token token1{};
+  token1[0] = 0x42;
+  token1[15] = 0x5A;
+  TickEvent event;
+  const auto batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token0}, Bind{1, token1}},
+      std::vector<Paint>{Paint{0, 0, 0xFF112233u},
+                         Paint{1, 5, 0xFF445566u}});
+  check(server.process_batch(batch, event, error),
+        "frame fixture bind+paint accepted");
+  check(server.canvas()[0] == 0xFF112233u &&
+            server.canvas()[5] == 0xFF445566u,
+        "frame fixture canvas set");
+
+  std::string response;
+  check(http_get(server.frame_port(), "/frame.bmp", response),
+        "frame BMP request answered");
+  const std::size_t head_end = response.find("\r\n\r\n");
+  check(head_end != std::string::npos, "frame BMP has HTTP headers");
+  if (head_end != std::string::npos) {
+    const std::string head = response.substr(0, head_end);
+    const std::string bmp = response.substr(head_end + 4);
+    check(head.find("HTTP/1.1 200 OK") == 0, "frame BMP status is 200");
+    check(head.find("Content-Type: image/bmp") != std::string::npos,
+          "frame BMP content type");
+    check(bmp.size() == 54 + 12 * 3, "frame BMP size matches 4x3 canvas");
+    if (bmp.size() >= 54) {
+      check(bmp[0] == 'B' && bmp[1] == 'M', "frame BMP magic");
+      check(bmp_u32(bmp, 18) == 4 && bmp_u32(bmp, 22) == 3,
+            "frame BMP dimensions");
+      // 正高度 BMP 从下往上存：源 (0,0) 在最后一行的开头。
+      check(static_cast<unsigned char>(bmp[54 + 2 * 12 + 0]) == 0x11 &&
+                static_cast<unsigned char>(bmp[54 + 2 * 12 + 1]) == 0x22 &&
+                static_cast<unsigned char>(bmp[54 + 2 * 12 + 2]) == 0x33,
+            "frame BMP stores BGR bottom-up");
+      check(static_cast<unsigned char>(bmp[54 + 1 * 12 + 3]) == 0x44 &&
+                static_cast<unsigned char>(bmp[54 + 1 * 12 + 4]) == 0x55 &&
+                static_cast<unsigned char>(bmp[54 + 1 * 12 + 5]) == 0x66,
+            "frame BMP samples the requested pixel");
+    }
+  }
+
+  response.clear();
+  check(http_get(server.frame_port(), "/frame.bmp?scale=2", response),
+        "scaled frame BMP request answered");
+  const std::size_t scaled_end = response.find("\r\n\r\n");
+  check(scaled_end != std::string::npos, "scaled frame BMP has headers");
+  if (scaled_end != std::string::npos) {
+    const std::string bmp = response.substr(scaled_end + 4);
+    check(bmp.size() == 54 + 8 * 2, "scaled frame BMP size matches 2x2");
+    if (bmp.size() >= 54)
+      check(bmp_u32(bmp, 18) == 2 && bmp_u32(bmp, 22) == 2,
+            "scaled frame BMP dimensions");
+  }
+
+  response.clear();
+  check(http_get(server.frame_port(), "/", response),
+        "frame HTML request answered");
+  check(response.find("text/html") != std::string::npos &&
+            response.find("/frame.bmp") != std::string::npos,
+        "frame HTML points at /frame.bmp");
+
+  server.stop();
+}
+
 void test_end_to_end(const std::string& cert, const std::string& key) {
   constexpr std::uint32_t W = 16;
   constexpr std::uint32_t H = 16;
@@ -379,6 +526,7 @@ int main(int argc, char** argv) {
 
   test_state_machine();
   test_public_stream(cert, key);
+  test_frame_endpoint(cert, key);
   test_end_to_end(cert, key);
 
   if (failures == 0) {

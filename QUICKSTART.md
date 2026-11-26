@@ -98,7 +98,15 @@ awk -F, 'NR>1 { c[$2]++ } END { for (k in c) print c[k], k }' /tmp/fake_trace.cs
 ```
 
 假服务端的公共流**立即推送**；线上公共流按 `public_delay_ms` 延迟（实机 60 秒），两者不要混淆。
-它的实时画面也可以直接用自带 TUI（`--tui`）看。`--fake` 默认不读 `tokens.json`，自动用一个合成 token。
+实时画面可以用自带 TUI（`--tui`）看，也可以给假服务端加一个只读 BMP 看图端口：
+
+```bash
+./fake-server --frame-port 18444
+# 浏览器打开 http://127.0.0.1:18444/ ，或直接取 /frame.bmp?scale=2
+```
+
+`--frame-port` 只监听 `127.0.0.1`，不影响 TLS/WebSocket 的 `public=1`，也不能用来验证协议或绘画；
+`--frame-port 0` 会选临时端口并在启动日志里打印实际地址。`--fake` 默认不读 `tokens.json`，自动用一个合成 token。
 完整参数见 [README.md](README.md) 和 `./fake-server --help`。
 
 ## 4. 线上观察（只读，不用 token）

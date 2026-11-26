@@ -5,7 +5,8 @@
 //   ./main --fake --scheduler newsch1122 --draw 4,4,FF0000 --limit 1
 //
 // 实现 /ws?public=0（绑定/绘画/TICK）和 /ws?public=1（RULES + SNAPSHOT/PUBLIC）；
-// 公共流立即推送（不模拟 public_delay_ms），没有 HTTP API、竞争者和断线注入。
+// 公共流立即推送（不模拟 public_delay_ms）。可选 --frame-port 在 127.0.0.1 上
+// 开一个只读看图 HTTP 端点（BMP），不实现线上协议 API、竞争者和断线注入。
 #include "fake_server/fake_server.hpp"
 #include "fake_server/tui.hpp"
 
@@ -28,6 +29,7 @@ void usage(const char* program) {
   std::printf("usage: %s [options]\n", program);
   std::puts("  --host <ipv4>                监听地址（默认 127.0.0.1）");
   std::puts("  --port N                     监听端口（默认 18443，0=临时端口）");
+  std::puts("  --frame-port N               本地 BMP 看图端口（0=临时端口；默认关闭）");
   std::puts("  --width N / --height N       画布尺寸（默认 16x16）");
   std::puts("  --radius N                   声纳半径（默认 2）");
   std::puts("  --tps N                      RULES 里的 tick 频率（默认 128）");
@@ -104,6 +106,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "bad --port: %s\n", value);
         return 2;
       }
+    } else if (!std::strcmp(arg, "--frame-port")) {
+      const char* value = need(arg);
+      if (!value) return 2;
+      if (!parse_u16(value, config.frame_port)) {
+        std::fprintf(stderr, "bad --frame-port: %s\n", value);
+        return 2;
+      }
+      config.frame_enabled = true;
     } else if (!std::strcmp(arg, "--width")) {
       const char* value = need(arg);
       if (!value) return 2;
@@ -206,6 +216,7 @@ int main(int argc, char** argv) {
   if (use_tui) {
     FakeServerConfig view = config;
     view.port = server.port();
+    view.frame_port = server.frame_port();
     if (!run_tui(server, view, g_stop)) {
       std::fprintf(stderr, "TUI failed, falling back to headless mode\n");
       use_tui = false;
@@ -215,6 +226,9 @@ int main(int argc, char** argv) {
   if (!use_tui) {
     std::printf("fake_server listening %s:%u\n", config.host.c_str(),
                 static_cast<unsigned>(server.port()));
+    if (config.frame_enabled)
+      std::printf("frame=http://127.0.0.1:%u/ (BMP, read-only)\n",
+                  static_cast<unsigned>(server.frame_port()));
     std::printf("cert=%s key=%s\n", config.cert.c_str(), config.key.c_str());
     if (!config.trace_path.empty())
       std::printf("trace=%s\n", config.trace_path.c_str());

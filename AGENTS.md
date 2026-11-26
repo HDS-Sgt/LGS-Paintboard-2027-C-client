@@ -123,8 +123,9 @@ repo/ikapb/         上游仓库（2027 分支检出；本地克隆，不入库�
 fake_server/        独立假服务端：TLS/WS/zstd、严格 BATCH、画布/画笔/冷却/声纳
   fake_server.hpp   共用的服务端实现（/ws?public=0 工作连接 + /ws?public=1
                     RULES/SNAPSHOT/PUBLIC 公共流，立即推送、无竞争者；
-                    每连接一线程，--trace 事件 CSV + TUI 快照）
-  main.cpp          `./fake-server` 独立进程入口
+                    每连接一线程，--trace 事件 CSV + TUI 快照；
+                    可选 --frame-port 在 127.0.0.1 上提供只读 BMP 看图 HTTP）
+  main.cpp          `./fake-server` 独立进程入口（--frame-port）
   tui.cpp/tui.hpp   PDCursesMod 实时界面（--tui；q/Ctrl-C 退出，失败自动回退无界面）
 fake-server         `make fake-server` 生成的独立服务端（默认 127.0.0.1:18443）
 testfiles/          探针与对拍程序；详见 testfiles/README.md
@@ -135,8 +136,8 @@ testfiles/          探针与对拍程序；详见 testfiles/README.md
   new_sch1122_sonar_test/new_sch1122_repair_test/sonar_tiling_test/
   cli_test/alternate_scheduler_test
   fake_server_test.cpp  假服务端测试：直接状态机 + 公共流 SNAPSHOT/PUBLIC/since
-                        补发 + 公共/工作并发 + NewSch1122 端到端；
-                        服务端实现来自 fake_server/fake_server.hpp
+                        补发 + 公共/工作并发 + BMP/HTML 看图端点 +
+                        NewSch1122 端到端；服务端实现来自 fake_server/fake_server.hpp
   pub_decode/pub_apply/web_test 等探针
 pull_pub.sh         走 7890 代理拉公共画面（HTTP），失败回退直连
 snap_retry.sh       快照重试（HTTP，成功后出 PPM/PNG）

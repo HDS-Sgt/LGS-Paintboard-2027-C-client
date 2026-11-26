@@ -265,7 +265,10 @@ void draw_snapshot(const FakeServerSnapshot& snap,
                std::to_string(snap.width) + "x" + std::to_string(snap.height) +
                "  radius " + std::to_string(snap.radius) + "  slots " +
                std::to_string(snap.active_bindings) + "/" +
-               std::to_string(snap.max_slots),
+               std::to_string(snap.max_slots) +
+               (config.frame_enabled
+                    ? "  frame 127.0.0.1:" + std::to_string(config.frame_port)
+                    : ""),
            A_BOLD);
   put_text(1, 0, cols,
            "uptime " + duration_text(snap.now_us - snap.started_us) +
