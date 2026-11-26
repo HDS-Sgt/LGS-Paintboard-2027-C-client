@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -54,6 +55,34 @@ void test_fake_flag() {
   assert(result.config.tokens[0].group == Group::Paint);
 }
 
+void test_no_public() {
+  unsetenv("IKAPB_TOKEN");
+
+  CliResult work = parse({"paintboard_new", "--no-public", "--fake",
+                          "--draw", "1,1,FF0000"});
+  assert(work.ok);
+  assert(work.config.no_public);
+  assert(!work.config.observe);
+  assert(!work.config.tokens.empty());
+
+  CliResult override = parse({"paintboard_new", "--no-public", "--observe",
+                              "--fake"});
+  assert(override.ok);
+  assert(override.config.no_public);
+  assert(!override.config.observe);
+  assert(!override.config.tokens.empty());
+
+  CliResult no_token = parse(
+      {"paintboard_new", "--no-public", "--tokens", "/dev/null"});
+  assert(!no_token.ok);
+  assert(no_token.error.find("paint token") != std::string::npos);
+
+  CliResult board = parse({"paintboard_new", "--no-public", "--fake",
+                           "--board-out", "/tmp/x.ppm"});
+  assert(!board.ok);
+  assert(board.error.find("public stream") != std::string::npos);
+}
+
 void test_scheduler_flag() {
   CliResult def = parse({"paintboard_new"});
   assert(def.ok);
@@ -78,6 +107,7 @@ int main() {
   test_draw_and_flags();
   test_unknown_and_help();
   test_fake_flag();
+  test_no_public();
   test_scheduler_flag();
   std::puts("cli_test OK");
   return 0;

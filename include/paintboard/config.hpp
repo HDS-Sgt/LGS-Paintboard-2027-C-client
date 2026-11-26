@@ -39,7 +39,7 @@ struct Config {
   std::uint64_t early_us = 0;
 
   SchedulerKind scheduler = SchedulerKind::Classic;
-  bool observe = false, daemon = false, dry_run = false;
+  bool observe = false, no_public = false, daemon = false, dry_run = false;
   std::uint64_t limit = 0;
   std::string sonar_out, board_out;
 };

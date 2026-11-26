@@ -176,6 +176,7 @@ void print_usage(const char* program) {
   std::puts("  --sonar-stride N                 声纳采样步长（0=自动）");
   std::puts("  --round-cap N / --queue-cap N    生产/队列上限");
   std::puts("  --observe                        同时跑 public=1 观察连接");
+  std::puts("  --no-public                      不建立 public=1 连接（需至少一个工作 token）");
   std::puts("  --fake                           连接本地独立 fake-server（默认 127.0.0.1:18443）");
   std::puts("  --fake-host <host>               fake-server 地址（默认 127.0.0.1）");
   std::puts("  --fake-port <port>               fake-server 端口（默认 18443）");
@@ -279,6 +280,8 @@ CliResult parse_cli(int argc, char** argv) {
     } else if (!std::strcmp(arg, "--observe")) {
       config.observe = true;
       observe_explicit = true;
+    } else if (!std::strcmp(arg, "--no-public")) {
+      config.no_public = true;
     } else if (!std::strcmp(arg, "--fake")) {
       fake = true;
     } else if (!std::strcmp(arg, "--fake-host")) {
@@ -400,8 +403,9 @@ CliResult parse_cli(int argc, char** argv) {
     config.port = fake_port;
     config.proxy.clear();
     // 没有 token 时给一个合成 paint token，保证 --fake --draw 能直接跑通。
-    // 显式 --observe 表示用户只想要公共流，此时不自动加 token。
-    if (config.tokens.empty() && !observe_explicit) {
+    // 显式 --observe 表示用户只想要公共流，此时不自动加 token；但 --no-public
+    // 明确要求工作连接，所以仍然补合成 token。
+    if (config.tokens.empty() && (!observe_explicit || config.no_public)) {
       const char* synthetic = "00000000-0000-0000-0000-000000000001";
       if (!add_token(config, Group::Paint, synthetic)) {
         result.error = "bad synthetic fake token";
@@ -410,8 +414,19 @@ CliResult parse_cli(int argc, char** argv) {
     }
   }
 
-  if (config.tokens.empty() && !config.observe)
+  // --no-public 优先于 --observe，方便直接追加到已有命令上压掉公共流量。
+  if (config.no_public)
+    config.observe = false;
+  if (config.tokens.empty() && !config.observe && !config.no_public)
     config.observe = true;
+  if (config.no_public && config.tokens.empty()) {
+    result.error = "--no-public needs at least one paint token";
+    return result;
+  }
+  if (config.no_public && !config.board_out.empty()) {
+    result.error = "--board-out needs the public stream; drop --no-public";
+    return result;
+  }
 
   // repair 组前 N 个槽位常驻声纳网格点。
   std::uint32_t left = config.repair_follow;

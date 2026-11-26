@@ -77,10 +77,17 @@ void Engine::start_public() {
 }
 
 int Engine::run() {
-  if (config_.tokens.empty())
+  if (config_.tokens.empty() && !config_.no_public)
     config_.observe = true;
+  if (config_.no_public && config_.tokens.empty()) {
+    log_.logf("[main] --no-public needs at least one paint token\n");
+    finish();
+    return 2;
+  }
+  if (config_.no_public)
+    log_.logf("[pub] disabled by --no-public\n");
 
-  if (config_.observe || config_.tokens.empty())
+  if (!config_.no_public && (config_.observe || config_.tokens.empty()))
     start_public();
 
   int rc = 0;

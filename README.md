@@ -79,10 +79,15 @@ HTTPS_PROXY=http://127.0.0.1:7890 ./main --dry-run
 | `--round-cap N` / `--queue-cap N` | 生产 / 队列上限 |
 | `--repair-follow N` | 常驻声纳网格点的 repair 槽位数 |
 | `--observe` | 同时跑一条 `public=1` 观察连接 |
+| `--no-public` | 明确关闭 `public=1` 接收（优先于 `--observe`）；至少需要一个工作 token，不能与 `--board-out` 同用 |
 | `--fake` | 连接本地独立 fake-server，默认 `127.0.0.1:18443` |
 | `--fake-host <host>` / `--fake-port <port>` | fake-server 地址/端口 |
 | `--fake-cert <file>` | 信任的 fake-server 证书，默认 `fake_server_cert.pem` |
-| `--sonar-out <file.ppm>` / `--board-out <file.ppm>` | 退出时导出声纳表 / 公共画面（后者需 `--observe`） |
+| `--sonar-out <file.ppm>` / `--board-out <file.ppm>` | 退出时导出声纳表 / 公共画面（后者需要公共流） |
+
+有 token 时默认就不开公共流；`--no-public` 主要用于把已有命令里的 `--observe` 压掉，
+或明确保证工作连接不额外收 `SNAPSHOT`/`PUBLIC`。没有工作 token 时不能用它（否则没有连接可跑），
+`--board-out` 依赖公共画面，也不能与它同用。
 
 ### 网络与代理
 
@@ -157,7 +162,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 ./main --fake --observe
 ```
 
-`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并清掉 `IKAPB_HOST_IP` / `IKAPB_DNS_FAMILY`，避免本地 host 被钉成线上 IP 或强制 IPv6 解析。`HTTPS_PROXY` / `ALL_PROXY` 保留：代理规则应让 `127.0.0.0/8` 走 `DIRECT,no-resolve`。默认不读 `tokens.json`：没有显式 token 且未加 `--observe` 时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
+`--fake` 会连接 `127.0.0.1:18443`，设置 `SSL_CERT_FILE=fake_server_cert.pem`，并清掉 `IKAPB_HOST_IP` / `IKAPB_DNS_FAMILY`，避免本地 host 被钉成线上 IP 或强制 IPv6 解析。`HTTPS_PROXY` / `ALL_PROXY` 保留：代理规则应让 `127.0.0.0/8` 走 `DIRECT,no-resolve`。默认不读 `tokens.json`：没有显式 token 且未加 `--observe`（或同时加了 `--no-public`）时会自动用一个合成 paint token；要用真实 token 做本地测试请显式传 `--tokens tokens.json`。
 
 常用参数：
 

@@ -144,6 +144,8 @@ cp tokens.example.json tokens.json
 要点：
 
 - 默认调度器是 `classic`；`newsch1122` 是实验调度器，假服务端测试也用这个口径。
+- 有 token 时默认不跑公共流；若命令里带了 `--observe`，加 `--no-public` 可压掉
+  `public=1`，避免收 `SNAPSHOT`/`PUBLIC`（`--no-public` 优先，且至少需要一个工作 token）。
 - `--limit N` 统计**所有组**的 `OK`（paint + repair + sonar）。
 - 直连超时就给命令前加 `HTTPS_PROXY=http://127.0.0.1:7890`。
 - token 会按 16 字节去重；同一 uid 重复绑定会让先绑的槽位 `lost`。
