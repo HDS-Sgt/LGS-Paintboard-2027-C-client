@@ -86,11 +86,11 @@ void test_no_public() {
 void test_scheduler_flag() {
   CliResult def = parse({"paintboard_new"});
   assert(def.ok);
-  assert(def.config.scheduler == SchedulerKind::Classic);
+  assert(def.config.scheduler == SchedulerKind::NewSch1122);
 
-  CliResult new_sch = parse({"paintboard_new", "--scheduler", "NewSch1122"});
-  assert(new_sch.ok);
-  assert(new_sch.config.scheduler == SchedulerKind::NewSch1122);
+  CliResult classic = parse({"paintboard_new", "--scheduler", "classic"});
+  assert(classic.ok);
+  assert(classic.config.scheduler == SchedulerKind::Classic);
 
   CliResult dashed = parse({"paintboard_new", "--scheduler", "new-sch1122"});
   assert(dashed.ok);

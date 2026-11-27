@@ -5,8 +5,8 @@
 > [ikapb_protocol.md](ikapb_protocol.md)、[ikapb_impl_guide.md](ikapb_impl_guide.md)、[AGENTS.md](AGENTS.md)。
 
 `./main` 有两种模式：不带 token 时只收公共画面（`/ws?public=1`）；有 token 时再开一条工作连接
-（`/ws?public=0`），用 `BATCH` 落笔并根据 `TICK` 声纳补画。默认 `Classic` 调度器，
-`--scheduler newsch1122` 启用实验调度器。
+（`/ws?public=0`），用 `BATCH` 落笔并根据 `TICK` 声纳补画。默认 `NewSch1122` 调度器，
+`--scheduler classic` 可切回经典调度器。
 
 ## 0. 准备
 
@@ -151,7 +151,7 @@ cp tokens.example.json tokens.json
 
 要点：
 
-- 默认调度器是 `classic`；`newsch1122` 是实验调度器，假服务端测试也用这个口径。
+- 默认调度器是 `newsch1122`；`classic` 为经典基线调度器，可用 `--scheduler classic` 切回。
 - 有 token 时默认不跑公共流；若命令里带了 `--observe`，加 `--no-public` 可压掉
   `public=1`，避免收 `SNAPSHOT`/`PUBLIC`（`--no-public` 优先，且至少需要一个工作 token）。
 - `--limit N` 统计**所有组**的 `OK`（paint + repair + sonar）。

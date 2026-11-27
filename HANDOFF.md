@@ -9,7 +9,7 @@
 - 工作区：只有两个未跟踪文件 `main.cpp`（旧单文件副本）和 `targetII.png`（未被引用），是有意不提交的；其他干净。
 - 构建：`make -q` 返回 0（`./main` 与源码同步）；`make test` 已构建全部 14 个测试二进制。
 - 验证：14 个测试全部 rc=0；`replay_main` → `REPLAY_MATCH`；`pub_apply` → `PUB_APPLY_MATCH`（2026-11-22 18:30 复跑）。
-- 调度器：默认 `ClassicScheduler`；`--scheduler newsch1122` 启用本轮新写的 `NewSch1122`（矩形分块 paint、菱形密铺 sonar、16 自由 repair + 绑定中心）。
+- 调度器：默认 `NewSch1122`；`--scheduler classic` 可切回 `ClassicScheduler` 基线（矩形分块 paint、菱形密铺 sonar、16 自由 repair + 绑定中心）。
 - 网络：本机国际 IPv4 到 Cloudflare 被阻断，IPv6 抖动；首选用户已经运行的 `127.0.0.1:7890` 代理，**禁止自行启动 Clash**。
 - Git 凭据：`credential.helper=store`，`~/.git-credentials` 存在且权限 600；`git push` 可直接用。SSH 公钥 `~/.ssh/id_ed25519.pub` 也在，但当前 remote 是 HTTPS。
 
@@ -86,11 +86,11 @@ curl -sS --proxy http://127.0.0.1:7890 -o /dev/null -w '%{http_code} %{time_tota
 
 ## 4. 调度器现状
 
-### ClassicScheduler（默认，线上基线）
+### ClassicScheduler（线上基线，`--scheduler classic`）
 
 `src/scheduler/classic_scheduler.cpp`。paint / repair / sonar 三组生产者 + 全局 `Plan` + 时间优先队列；`Plan` 与 `target_complete` 的定义也在这里。行为保持原样，不要为了实验改它。
 
-### NewSch1122（实验，`--scheduler newsch1122`）
+### NewSch1122（默认）
 
 `src/scheduler/new_sch1122.cpp` + `src/scheduler/sonar_tiling.cpp`。
 

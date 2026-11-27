@@ -14,9 +14,9 @@
 
 ## 调度器
 
-默认 `ClassicScheduler` 保留原来的「绘制 / 修复 / 声纳三组生产者 + 时间优先队列」，行为作为线上基线。
+默认 `NewSch1122`；`ClassicScheduler` 保留原来的「绘制 / 修复 / 声纳三组生产者 + 时间优先队列」，作为线上基线可通过 `--scheduler classic` 选用。
 
-`--scheduler newsch1122` 启用实验调度器 `NewSch1122`，它复用同一套 `Plan` / 队列 / 结果处理，但把三个组的策略改成了分块维护：
+`NewSch1122`（默认）复用同一套 `Plan` / 队列 / 结果处理，但把三个组的策略改成了分块维护：
 
 | 组 | NewSch1122 的策略 |
 |---|---|
@@ -65,7 +65,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 ./main --dry-run
 
 | 参数 | 说明 |
 |---|---|
-| `--scheduler <name>` | `classic`（默认）或 `newsch1122` |
+| `--scheduler <name>` | `newsch1122`（默认）或 `classic` |
 | `--token <uuid>` / `--token-paint <uuid>` | 绘制组 token，可重复；也可用 `IKAPB_TOKEN` |
 | `--token-repair <uuid>` / `--token-sonar <uuid>` | 修复组 / 声纳组 token，可重复 |
 | `--tokens <file.json>` | 从 JSON 读取三组 token，默认自动读 `./tokens.json` |
@@ -196,7 +196,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 make test-fake-server
 ```
 
-它构建 `testfiles/fake_server_test`，跑直接状态机测试、公共流 `SNAPSHOT`/`PUBLIC`/带 `since` 补发测试，以及一个 NewSch1122 的 16×16 端到端场景；端到端同时开公共观察连接，最终断言服务端画布和公共流画面都逐像素等于目标图。测试显式使用 `NewSch1122`，默认 `ClassicScheduler` 不变。
+它构建 `testfiles/fake_server_test`，跑直接状态机测试、公共流 `SNAPSHOT`/`PUBLIC`/带 `since` 补发测试，以及一个 NewSch1122 的 16×16 端到端场景；端到端同时开公共观察连接，最终断言服务端画布和公共流画面都逐像素等于目标图。测试显式使用 `NewSch1122`；当前默认调度器也是 `NewSch1122`。
 
 证书默认生成在仓库根目录：`fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
 

@@ -181,7 +181,7 @@ void print_usage(const char* program) {
   std::puts("  --fake-host <host>               fake-server 地址（默认 127.0.0.1）");
   std::puts("  --fake-port <port>               fake-server 端口（默认 18443）");
   std::puts("  --fake-cert <file>               信任的 fake-server 证书（默认 fake_server_cert.pem）");
-  std::puts("  --scheduler <name>               调度器：classic（默认）/ newsch1122");
+  std::puts("  --scheduler <name>               调度器：newsch1122（默认）/ classic");
   std::puts("  --sonar-out <file.ppm>           退出时导出声纳表");
   std::puts("  --board-out <file.ppm>           退出时导出公共画面");
 }
