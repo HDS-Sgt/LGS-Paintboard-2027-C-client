@@ -1,4 +1,5 @@
 from __future__ import annotations  # 兼容 Python 3.8 类型注解
+import argparse
 import asyncio
 import heapq
 import random
@@ -16,6 +17,10 @@ import zstandard as zstd
 # ==============================================================================
 SERVER_HTTP = "https://pb.ika.zip"
 SERVER_WS = "wss://pb.ika.zip/ws?public=0"
+FAKE_MODE = False
+FAKE_HOST = "127.0.0.1"
+FAKE_PORT = 18443
+SSL_VERIFY = True
 
 # 默认主矩形区域坐标 (保留变量兼容，包含边界: [Paintxl, Paintxr] x [Paintyl, Paintyr])
 Paintxl = 0
@@ -179,6 +184,19 @@ class TokenManager:
         self.total_ready = max(0, self.total_ready - 1)
 
     async def fetch_worker(self, session: aiohttp.ClientSession) -> None:
+        if FAKE_MODE:
+            # 假服务端：直接生成随机 token，不请求 HTTP API
+            while self.total_ready < self.target_count:
+                if self.queue.qsize() > 500:
+                    await asyncio.sleep(0.5)
+                    continue
+                self.total_ready += 1
+                token_bytes = uuid.uuid4().bytes
+                self.save_token(token_bytes)
+                await self.queue.put(token_bytes)
+                await asyncio.sleep(0)  # yield
+            return
+
         url = f"{SERVER_HTTP}/api/paint-token"
         while True:
             if self.total_ready >= self.target_count:
@@ -1081,8 +1099,14 @@ class TacticalPainter:
         while True:
             self.reset_conn_state()
             try:
+                ws_url = (
+                    f"wss://{FAKE_HOST}:{FAKE_PORT}/ws?public=0"
+                    if FAKE_MODE
+                    else SERVER_WS
+                )
+                ssl_arg = False if FAKE_MODE else True
                 async with ws_session.ws_connect(
-                    SERVER_WS, autoping=True, max_msg_size=16 * 1024 * 1024
+                    ws_url, autoping=True, max_msg_size=16 * 1024 * 1024, ssl=ssl_arg
                 ) as ws:
                     recv_t = asyncio.create_task(self.recv_loop(ws))
                     send_t = asyncio.create_task(self.send_loop(ws))
@@ -1097,6 +1121,22 @@ class TacticalPainter:
 
 
 async def main() -> None:
+    # 解析命令行参数
+    parser = argparse.ArgumentParser(description="Ikapb 压测脚本")
+    parser.add_argument("--fake", action="store_true", help="适配假服务端模式")
+    parser.add_argument("--fake-host", default="127.0.0.1", help="假服务端监听地址（默认 127.0.0.1）")
+    parser.add_argument("--fake-port", type=int, default=18443, help="假服务端监听端口（默认 18443）")
+    parser.add_argument("--no-ssl-verify", action="store_true", help="跳过 SSL 证书验证（假服务端用）")
+    args = parser.parse_args()
+
+    global FAKE_MODE, FAKE_HOST, FAKE_PORT, SSL_VERIFY
+    if args.fake:
+        FAKE_MODE = True
+        FAKE_HOST = args.fake_host
+        FAKE_PORT = args.fake_port
+        if args.no_ssl_verify:
+            SSL_VERIFY = False
+
     # 汇总配置的矩形列表（若 PAINT_RECTS 为空则回退使用 Paintxl/xr/yl/yr）
     target_rects = (
         list(PAINT_RECTS)
@@ -1104,27 +1144,41 @@ async def main() -> None:
         else [(Paintxl, Paintxr, Paintyl, Paintyr)]
     )
 
-    http_conn = aiohttp.TCPConnector(limit=128)
+    http_conn = aiohttp.TCPConnector(limit=128, ssl=SSL_VERIFY)
     ws_conn = aiohttp.TCPConnector(limit=4)
     async with aiohttp.ClientSession(connector=http_conn) as http_session, aiohttp.ClientSession(
         connector=ws_conn
     ) as ws_session:
-        print(f"[*] 正在请求 {SERVER_HTTP}/api/meta ...")
-        async with http_session.get(f"{SERVER_HTTP}/api/meta") as resp:
-            meta = await resp.json()
+        if FAKE_MODE:
+            print(f"[*] 伪服务端模式：连接 {FAKE_HOST}:{FAKE_PORT}")
+            # 伪服务端不实现 /api/meta，使用固定参数或从 WS RULES 读取
+            # 这里使用固定的小画布参数，便于快速启动
+            board_w, board_h = 32, 32
+            c0_us, k_us = 500000, 5000  # 0.5s 基础CD，5ms/px
+            sonar_r = 2
+            max_slots = 64
+            print(
+                f"[*] 固定参数: 画布={board_w}x{board_h}, "
+                f"基础CD={c0_us/1e6:.2f}s, 距离CD={k_us/1e6:.2f}s/px, "
+                f"声呐半径={sonar_r}, 槽位上限={max_slots}"
+            )
+        else:
+            print(f"[*] 正在请求 {SERVER_HTTP}/api/meta ...")
+            async with http_session.get(f"{SERVER_HTTP}/api/meta") as resp:
+                meta = await resp.json()
 
-        board_w = meta["board"]["width"]
-        board_h = meta["board"]["height"]
-        c0_us = meta["rules"]["cooldown_base_us"]
-        k_us = meta["rules"]["cooldown_per_px_us"]
-        sonar_r = meta["rules"]["sonar_radius_px"]
-        max_slots = meta["limits"]["max_slots"]
+            board_w = meta["board"]["width"]
+            board_h = meta["board"]["height"]
+            c0_us = meta["rules"]["cooldown_base_us"]
+            k_us = meta["rules"]["cooldown_per_px_us"]
+            sonar_r = meta["rules"]["sonar_radius_px"]
+            max_slots = meta["limits"]["max_slots"]
 
-        print(
-            f"[*] 服务器参数: 画布={board_w}x{board_h}, "
-            f"基础CD={c0_us/1e6:.2f}s, 距离CD={k_us/1e6:.2f}s/px, "
-            f"声呐半径={sonar_r}, 槽位上限={max_slots}"
-        )
+            print(
+                f"[*] 服务器参数: 画布={board_w}x{board_h}, "
+                f"基础CD={c0_us/1e6:.2f}s, 距离CD={k_us/1e6:.2f}s/px, "
+                f"声呐半径={sonar_r}, 槽位上限={max_slots}"
+            )
 
         total_tokens = max(1, TOTAL_TOKENS)
         token_mgr = TokenManager(total_tokens)

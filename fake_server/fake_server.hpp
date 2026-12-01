@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <random>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -1263,7 +1264,37 @@ class FakeServer {
       }
       return false;
     }
+  }
+
+  bool ssl_send_http(SSL* ssl, const std::string& status,
+                     const std::string& content_type,
+                     const std::string& body) {
+    std::string head = "HTTP/1.1 " + status + "\r\n";
+    head += "Content-Type: " + content_type + "\r\n";
+    head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    head += "Connection: close\r\n\r\n";
+    if (!ssl_write_all(ssl, reinterpret_cast<const std::uint8_t*>(head.data()),
+                       head.size()))
+      return false;
+    if (!body.empty())
+      return ssl_write_all(ssl,
+                           reinterpret_cast<const std::uint8_t*>(body.data()),
+                           body.size());
     return true;
+  }
+
+  static std::string random_hex(std::size_t bytes) {
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    static const char* hex = "0123456789abcdef";
+    std::uniform_int_distribution<int> dist(0, 255);
+    std::string out;
+    out.resize(bytes * 2);
+    for (std::size_t i = 0; i < bytes; ++i) {
+      const int v = dist(rng);
+      out[i * 2] = hex[(v >> 4) & 0xF];
+      out[i * 2 + 1] = hex[v & 0xF];
+    }
+    return out;
   }
 
   bool send_frame(SSL* ssl, std::uint8_t op,
@@ -1639,6 +1670,31 @@ class FakeServer {
     const RequestTarget target = parse_target(header);
     close_detail = target.public_stream ? "public client closed"
                                         : "work client closed";
+    // Serve simple API routes for fake server compatibility
+    std::size_t first_lf = header.find("\r\n");
+    std::string first_line = (first_lf != std::string::npos) ? header.substr(0, first_lf) : "";
+    if (first_line.find("/api/meta") != std::string::npos) {
+      const std::string body =
+          "{\"board\":{\"width\":" + std::to_string(config_.width) +
+          ",\"height\":" + std::to_string(config_.height) +
+          "},\"rules\":{\"cooldown_base_us\":" +
+          std::to_string(config_.cooldown_base) +
+          ",\"cooldown_per_px_us\":" +
+          std::to_string(config_.cooldown_per_px) +
+          ",\"sonar_radius_px\":" + std::to_string(config_.radius) +
+          ",\"limits\":{\"max_slots\":" +
+          std::to_string(config_.max_slots) +
+          "}}}";
+      ssl_send_http(ssl, "200 OK", "application/json", body);
+      return finish();
+    }
+    if (first_line.find("/api/paint-token") != std::string::npos) {
+      const std::string body =
+          "{\"paint_token\":\"" + random_hex(16) + "\"}";
+      ssl_send_http(ssl, "200 OK", "application/json", body);
+      return finish();
+    }
+
     const std::string key = header_value(header, "sec-websocket-key");
     if (key.empty()) {
       std::lock_guard<std::mutex> lock(mu_);
