@@ -3,6 +3,7 @@
 #include "fake_server/fake_server.hpp"
 
 #include "net/public_client.hpp"
+#include "net/transport.hpp"
 #include "paintboard/board.hpp"
 #include "paintboard/config.hpp"
 #include "paintboard/engine.hpp"
@@ -396,12 +397,311 @@ void test_frame_endpoint(const std::string& cert, const std::string& key) {
   }
 
   response.clear();
+  check(http_get(server.frame_port(), "/frame.raw", response),
+        "frame raw request answered");
+  const std::size_t raw_end = response.find("\r\n\r\n");
+  check(raw_end != std::string::npos, "frame raw has HTTP headers");
+  std::uint64_t version = 0;
+  if (raw_end != std::string::npos) {
+    const std::string head = response.substr(0, raw_end);
+    const std::string body = response.substr(raw_end + 4);
+    check(head.find("HTTP/1.1 200 OK") == 0, "frame raw status is 200");
+    check(head.find("Content-Type: application/octet-stream") !=
+              std::string::npos,
+          "frame raw content type");
+    check(head.find("X-Board-Width: 4") != std::string::npos &&
+              head.find("X-Board-Height: 3") != std::string::npos,
+          "frame raw reports board dimensions");
+    check(body.size() == 4 * 3 * 4, "frame raw is RGBA");
+    if (body.size() == 48) {
+      check(static_cast<unsigned char>(body[0]) == 0x11 &&
+                static_cast<unsigned char>(body[1]) == 0x22 &&
+                static_cast<unsigned char>(body[2]) == 0x33 &&
+                static_cast<unsigned char>(body[3]) == 0xFF,
+            "frame raw pixel (0,0) is RGBA");
+      check(static_cast<unsigned char>(body[20]) == 0x44 &&
+                static_cast<unsigned char>(body[21]) == 0x55 &&
+                static_cast<unsigned char>(body[22]) == 0x66,
+            "frame raw pixel (1,1) is RGBA");
+    }
+    const std::size_t vpos = head.find("X-Board-Version: ");
+    if (vpos != std::string::npos)
+      version = std::strtoull(head.c_str() + vpos + 17, nullptr, 10);
+    check(version > 0, "frame raw reports canvas version");
+  }
+
+  response.clear();
+  check(http_get(server.frame_port(),
+                 "/frame.raw?v=" + std::to_string(version), response),
+        "conditional frame raw answered");
+  check(response.find("HTTP/1.1 304 Not Modified") == 0,
+        "unchanged version returns 304");
+  check(response.find("Content-Length: 0") != std::string::npos,
+        "304 has empty body");
+
+  response.clear();
   check(http_get(server.frame_port(), "/", response),
         "frame HTML request answered");
   check(response.find("text/html") != std::string::npos &&
-            response.find("/frame.bmp") != std::string::npos,
-        "frame HTML points at /frame.bmp");
+            response.find("<canvas") != std::string::npos &&
+            response.find("/frame.raw") != std::string::npos &&
+            response.find("/frame.bmp") == std::string::npos,
+        "frame HTML serves a canvas-only viewer");
 
+  server.stop();
+}
+
+bool recv_exact(int fd, std::uint8_t* data, std::size_t size) {
+  std::size_t got = 0;
+  while (got < size) {
+    const ssize_t n = ::recv(fd, data + got, size - got, 0);
+    if (n <= 0)
+      return false;
+    got += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+bool read_ws_frame(int fd, int& opcode, std::vector<std::uint8_t>& payload) {
+  std::uint8_t head[2];
+  if (!recv_exact(fd, head, 2))
+    return false;
+  opcode = head[0] & 0x0F;
+  std::uint64_t len = head[1] & 0x7F;
+  std::uint8_t ext[8];
+  if (len == 126) {
+    if (!recv_exact(fd, ext, 2))
+      return false;
+    len = (static_cast<std::uint64_t>(ext[0]) << 8) | ext[1];
+  } else if (len == 127) {
+    if (!recv_exact(fd, ext, 8))
+      return false;
+    len = 0;
+    for (int i = 0; i < 8; ++i)
+      len = (len << 8) | ext[i];
+  }
+  payload.resize(static_cast<std::size_t>(len));
+  return len == 0 || recv_exact(fd, payload.data(), payload.size());
+}
+
+void test_frame_websocket(const std::string& cert, const std::string& key) {
+  FakeServerConfig server_config;
+  server_config.width = 4;
+  server_config.height = 3;
+  server_config.radius = 1;
+  server_config.cooldown_base = 0;
+  server_config.cooldown_per_px = 0;
+  server_config.max_slots = 4;
+  server_config.cert = cert;
+  server_config.key = key;
+  server_config.frame_enabled = true;
+  server_config.frame_port = 0;
+
+  FakeServer server(server_config);
+  std::string error;
+  if (!server.start(error)) {
+    std::cerr << "ws frame server start failed: " << error << "\n";
+    ++failures;
+    return;
+  }
+
+  Token token0{};
+  token0[0] = 0x51;
+  token0[15] = 0x5A;
+  TickEvent event;
+  auto batch = protocol::encode_batch(
+      std::vector<Bind>{Bind{0, token0}},
+      std::vector<Paint>{Paint{0, 0, 0xFF112233u}});
+  check(server.process_batch(batch, event, error),
+        "ws frame fixture paint accepted");
+
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  check(fd >= 0, "ws frame client socket");
+  if (fd < 0) {
+    server.stop();
+    return;
+  }
+  timeval timeout{3, 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(server.frame_port());
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  check(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+        "ws frame client connected");
+  const std::string request =
+      "GET /frame.ws HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\n"
+      "Upgrade: websocket\r\n"
+      "Connection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n\r\n";
+  ::send(fd, request.data(), request.size(), 0);
+
+  std::string head;
+  while (head.find("\r\n\r\n") == std::string::npos &&
+         head.size() < 4096) {
+    char c = 0;
+    if (::recv(fd, &c, 1, 0) != 1)
+      break;
+    head.push_back(c);
+  }
+  check(head.find("HTTP/1.1 101 Switching Protocols") == 0,
+        "ws frame upgrade switches protocols");
+  check(head.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") !=
+            std::string::npos,
+        "ws frame accept derived from RFC key");
+
+  int opcode = 0;
+  std::vector<std::uint8_t> payload;
+  check(read_ws_frame(fd, opcode, payload), "ws frame receives initial frame");
+  check(opcode == 2, "ws frame is binary");
+  check(payload.size() == 16 + 4 * 3 * 4, "ws frame carries 16B header + RGBA");
+  std::uint64_t version0 = 0;
+  if (payload.size() >= 16) {
+    auto u32 = [&](std::size_t off) {
+      return static_cast<std::uint32_t>(payload[off]) |
+             (static_cast<std::uint32_t>(payload[off + 1]) << 8) |
+             (static_cast<std::uint32_t>(payload[off + 2]) << 16) |
+             (static_cast<std::uint32_t>(payload[off + 3]) << 24);
+    };
+    check(u32(0) == 4 && u32(4) == 3, "ws frame header has board size");
+    for (int i = 0; i < 8; ++i)
+      version0 |= static_cast<std::uint64_t>(payload[8 + i]) << (8 * i);
+    check(version0 > 0, "ws frame header has version");
+    if (payload.size() >= 20)
+      check(payload[16] == 0x11 && payload[17] == 0x22 &&
+                payload[18] == 0x33 && payload[19] == 0xFF,
+            "ws frame pixel (0,0) is RGBA");
+  }
+
+  // 再画一笔：服务端应在版本变化时立刻推送新帧，不需要客户端轮询。
+  batch = protocol::encode_batch(
+      std::vector<Bind>{},
+      std::vector<Paint>{Paint{0, 0, 0xFFAABBCCu}});
+  check(server.process_batch(batch, event, error),
+        "ws frame second paint accepted");
+  payload.clear();
+  check(read_ws_frame(fd, opcode, payload),
+        "ws frame receives pushed update");
+  if (payload.size() >= 20) {
+    std::uint64_t version1 = 0;
+    for (int i = 0; i < 8; ++i)
+      version1 |= static_cast<std::uint64_t>(payload[8 + i]) << (8 * i);
+    check(version1 > version0, "pushed frame has newer version");
+    check(payload[16] == 0xAA && payload[17] == 0xBB &&
+              payload[18] == 0xCC && payload[19] == 0xFF,
+          "pushed frame contains updated pixel");
+  }
+
+  // 客户端关闭：服务端应回 Close 并结束该连接。
+  const std::uint8_t client_close[6] = {0x88, 0x80, 0, 0, 0, 0};
+  ::send(fd, client_close, sizeof(client_close), 0);
+  payload.clear();
+  check(read_ws_frame(fd, opcode, payload) && opcode == 8,
+        "server replies close to client close");
+  ::close(fd);
+
+  server.stop();
+}
+
+void test_close_code_transport(const std::string& cert, const std::string& key) {
+  FakeServerConfig server_config;
+  server_config.width = 8;
+  server_config.height = 8;
+  server_config.radius = 1;
+  server_config.cooldown_base = 2000;
+  server_config.cooldown_per_px = 100;
+  server_config.max_slots = 4;
+  server_config.cert = cert;
+  server_config.key = key;
+
+  FakeServer server(server_config);
+  std::string error;
+  if (!server.start(error)) {
+    std::cerr << "close-code server start failed: " << error << "\n";
+    ++failures;
+    return;
+  }
+
+  TcpTransport transport("127.0.0.1", std::to_string(server.port()), "");
+  transport.connect("wss://127.0.0.1:" + std::to_string(server.port()) +
+                    "/ws?public=0");
+  auto rules = transport.recv(std::chrono::milliseconds(2000));
+  check(rules.has_value() && !rules->empty() && (*rules)[0] == 0x84,
+        "transport receives RULES before close");
+
+  // 发送非法 BATCH（长度不对）触发服务端 4000 关闭。
+  const std::vector<std::uint8_t> bad{0x01};
+  transport.send(bad);
+  bool caught = false;
+  std::uint16_t code = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  try {
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto payload = transport.recv(std::chrono::milliseconds(200));
+      if (payload && !payload->empty())
+        break;
+    }
+  } catch (const WebSocketClosed& closed) {
+    caught = true;
+    code = closed.code();
+  }
+  check(caught, "transport throws WebSocketClosed on close frame");
+  check(code == 4000, "close code 4000 is surfaced to caller");
+  server.stop();
+}
+
+void test_engine_stops_on_4005(const std::string& cert, const std::string& key) {
+  FakeServerConfig server_config;
+  server_config.width = 8;
+  server_config.height = 8;
+  server_config.radius = 1;
+  server_config.cooldown_base = 2000;
+  server_config.cooldown_per_px = 100;
+  server_config.max_slots = 4;
+  server_config.cert = cert;
+  server_config.key = key;
+  server_config.work_close_code = 4005;
+
+  FakeServer server(server_config);
+  std::string error;
+  if (!server.start(error)) {
+    std::cerr << "4005 server start failed: " << error << "\n";
+    ++failures;
+    return;
+  }
+
+  Config config;
+  config.host = "127.0.0.1";
+  config.port = std::to_string(server.port());
+  config.proxy.clear();
+  config.dry_run = true;
+  Token token{};
+  token[0] = 0x51;
+  token[15] = 0x5A;
+  config.tokens.push_back(TokenEntry{Group::Paint, token, false});
+
+  Engine engine(config);
+  std::atomic<bool> finished{false};
+  int rc = -1;
+  std::thread engine_thread([&] {
+    rc = engine.run();
+    finished.store(true);
+  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!finished.load() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  if (!finished.load())
+    engine.request_stop();
+  engine_thread.join();
+
+  check(finished.load(), "4005 stops engine instead of reconnecting");
+  check(rc == 2, "4005 returns error code 2");
+  check(server.snapshot().connections == 1,
+        "4005 does not loop reconnect");
   server.stop();
 }
 
@@ -527,6 +827,9 @@ int main(int argc, char** argv) {
   test_state_machine();
   test_public_stream(cert, key);
   test_frame_endpoint(cert, key);
+  test_frame_websocket(cert, key);
+  test_close_code_transport(cert, key);
+  test_engine_stops_on_4005(cert, key);
   test_end_to_end(cert, key);
 
   if (failures == 0) {

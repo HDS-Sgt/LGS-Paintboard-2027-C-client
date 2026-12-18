@@ -7,6 +7,7 @@
 #include "scheduler/classic_scheduler.hpp"
 #include "scheduler/new_sch1122.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,14 @@ bool write_ppm(const std::string& path, const std::vector<std::uint8_t>& rgb,
 
 std::size_t group_index(Group group) {
   return static_cast<std::size_t>(group);
+}
+
+std::uint32_t backoff_ms(int failures, std::uint32_t base,
+                         std::uint32_t cap) {
+  const int shift = std::min(failures > 0 ? failures - 1 : 0, 6);
+  const std::uint64_t delay = static_cast<std::uint64_t>(base) << shift;
+  return static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(delay, cap));
 }
 
 } // namespace
@@ -119,8 +128,27 @@ int Engine::run_work() {
   const char* proxy = config_.proxy.empty() ? env_proxy : config_.proxy.c_str();
   log_.logf("[work] proxy={}\n", proxy == nullptr ? "(none)" : proxy);
   const bool bind_wait = std::getenv("IKAPB_BIND_WAIT") != nullptr;
+  auto cleanup_disconnect = [&]() {
+    if (work_) {
+      auto pending = work_->take_pending();
+      if (scheduler_)
+        scheduler_->on_disconnect(std::move(pending));
+    }
+    connected = false;
+    started = false;
+  };
+  auto wait_retry = [&](std::uint32_t delay_ms) {
+    std::uint32_t waited = 0;
+    while (waited < delay_ms && !stop_.load() && !status_.stop.load() &&
+           !status_.abort.load()) {
+      const std::uint32_t step =
+          std::min<std::uint32_t>(100, delay_ms - waited);
+      sleep_ms(step);
+      waited += step;
+    }
+  };
 
-  while (!stop_.load() && !status_.stop.load()) {
+  while (!stop_.load() && !status_.stop.load() && !status_.abort.load()) {
     try {
       if (!connected) {
         work_->connect();
@@ -165,7 +193,8 @@ int Engine::run_work() {
         failures = 0;
       }
 
-      while (!stop_.load() && !status_.stop.load()) {
+      while (!stop_.load() && !status_.stop.load() &&
+             !status_.abort.load()) {
         auto event = work_->poll(std::chrono::milliseconds(50));
         if (event) {
           board_.apply_sonar(event->sonar);
@@ -227,18 +256,34 @@ int Engine::run_work() {
         }
       }
       return 0;
-    } catch (const std::exception& error) {
+    } catch (const WebSocketClosed& closed) {
+      cleanup_disconnect();
+      const std::uint16_t code = closed.code();
+      log_.logf("[work] closed code={}\n", code);
+      if (code == 4005) {
+        log_.logf("[work] IP banned (4005); stop reconnecting\n");
+        status_.abort.store(true);
+        return 2;
+      }
       ++failures;
-      if (!stop_.load() && !status_.stop.load()) {
-        log_.logf("[work] {} (retry {})\n", error.what(), failures);
-        if (work_) {
-          auto pending = work_->take_pending();
-          if (scheduler_)
-            scheduler_->on_disconnect(std::move(pending));
-        }
-        connected = false;
-        started = false;
-        sleep_ms(1000);
+      if (!stop_.load() && !status_.stop.load() && !status_.abort.load()) {
+        // 4000/4002 计违规（10 次/10 分钟封 IP），长退避避免刷停；
+        // 4003/4004 属可恢复断开，按普通指数退避重连。
+        const bool violation = code == 4000 || code == 4002;
+        const std::uint32_t delay =
+            backoff_ms(failures, violation ? 30000u : 1000u,
+                       violation ? 300000u : 60000u);
+        log_.logf("[work] reconnect in {}ms (retry {})\n", delay, failures);
+        wait_retry(delay);
+      }
+    } catch (const std::exception& error) {
+      cleanup_disconnect();
+      ++failures;
+      if (!stop_.load() && !status_.stop.load() && !status_.abort.load()) {
+        const std::uint32_t delay = backoff_ms(failures, 1000u, 60000u);
+        log_.logf("[work] {} (retry {}, reconnect in {}ms)\n", error.what(),
+                  failures, delay);
+        wait_retry(delay);
       }
     }
   }

@@ -197,10 +197,83 @@ void test_failed_bind_settles_without_retry() {
   check(h->painters[0]->view().bound, "good token bound");
   check(!h->painters[1]->view().bound, "bad token stays unbound");
   check(!h->painters[1]->view().want_bind, "bad token does not retry");
+  check(h->painters[1]->view().retired, "bad token is retired");
 
   const std::size_t sent_before = h->fake->sent.size();
   h->conn->flush();
   check(h->fake->sent.size() == sent_before, "no rebind flush for bad token");
+}
+
+void test_slot_invalid_bind_retries() {
+  auto h = make_harness(1);
+  h->conn->request_all_binds();
+  h->conn->flush();
+  check(h->fake->sent.size() == 1, "bind sent before invalid result");
+
+  // NO_PAINT_TOKEN(2)：槽位没绑上，应回到 want_bind 重新绑定。
+  h->fake->inbox.push_back(make_tick(1, {}, {2}, {0}));
+  check(h->conn->poll(std::chrono::milliseconds(10)).has_value(),
+        "slot invalid bind tick consumed");
+  const SlotView view = h->painters[0]->view();
+  check(!view.bound && !view.retired && view.want_bind,
+        "slot invalid keeps token alive and wants rebind");
+  check(h->conn->bind_fail_count() == 1, "slot invalid counted as bind failure");
+
+  h->conn->flush();
+  check(h->fake->sent.size() == 2, "slot invalid rebind sent");
+}
+
+void test_bad_paint_token_retires_and_releases_outbox() {
+  auto h = make_harness(1);
+  h->conn->request_all_binds();
+  h->conn->flush();
+  h->fake->inbox.push_back(make_tick(1, {}, {0}, {0}));
+  check(h->conn->poll(std::chrono::milliseconds(10)).has_value(),
+        "bind tick consumed");
+
+  PaintOp sent;
+  sent.id = 1;
+  sent.idx = 20;
+  sent.color = 0xFF112233u;
+  check(h->painters[0]->submit(sent, mono_us()), "submit sent op");
+  h->conn->flush();
+
+  PaintOp queued;
+  queued.id = 2;
+  queued.idx = 21;
+  queued.color = 0xFF445566u;
+  check(h->painters[0]->submit(queued, mono_us()), "submit queued op");
+
+  // 已发出的 op 返回 BAD_PAINT_TOKEN(3)：token 永久废弃，未发送的 outbox
+  // 也必须作为 BadToken 结果交回调度器，否则 claim 永久泄漏。
+  h->fake->inbox.push_back(make_tick(2, {}, {3}, {0}));
+  auto event = h->conn->poll(std::chrono::milliseconds(10));
+  check(event.has_value(), "bad token tick parsed");
+  check(event && event->results.size() == 2,
+        "in-flight and unsent ops both released");
+  bool saw_sent = false, saw_queued = false;
+  if (event) {
+    for (const TickResult& result : event->results) {
+      check(result.status == PaintStatus::BadToken,
+            "released op carries BadToken status");
+      saw_sent = saw_sent || result.op.idx == 20;
+      saw_queued = saw_queued || result.op.idx == 21;
+    }
+  }
+  check(saw_sent && saw_queued, "both op idx values released");
+
+  const SlotView view = h->painters[0]->view();
+  check(view.retired && !view.bound && !view.want_bind,
+        "bad token painter retired");
+  check(h->painters[0]->outbox_snapshot().empty(),
+        "retired painter outbox drained");
+  check(h->conn->binds_settled(), "retired token settles binds");
+
+  const std::size_t sent_before = h->fake->sent.size();
+  h->conn->request_all_binds();
+  h->conn->flush();
+  check(h->fake->sent.size() == sent_before,
+        "retired token refuses rebind and further flush");
 }
 
 void test_submit_and_ok() {
@@ -350,6 +423,8 @@ void test_send_failure_keeps_outbox() {
 int main() {
   test_bind_and_all_bound();
   test_failed_bind_settles_without_retry();
+  test_slot_invalid_bind_retries();
+  test_bad_paint_token_retires_and_releases_outbox();
   test_submit_and_ok();
   test_cooling_keeps_same_op();
   test_insufficient_results_keep_pending();
@@ -357,7 +432,7 @@ int main() {
   test_send_failure_keeps_outbox();
 
   if (failures == 0) {
-    std::cout << "fake_transport_test OK (7 scenarios)\n";
+    std::cout << "fake_transport_test OK (9 scenarios)\n";
     return 0;
   }
   std::cerr << failures << " failure(s)\n";

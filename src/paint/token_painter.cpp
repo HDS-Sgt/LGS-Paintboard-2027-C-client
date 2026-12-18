@@ -34,6 +34,7 @@ SlotView TokenPainter::view() const {
   out.follow = follow_;
   out.bound = bound_;
   out.want_bind = want_bind_;
+  out.retired = retired_;
   out.inflight = inflight_;
   out.has_brush = has_brush_;
   out.brush_idx = brush_idx_;
@@ -83,6 +84,8 @@ bool TokenPainter::submit(const PaintOp& op, Tick now) {
 
 void TokenPainter::request_bind() {
   std::lock_guard<std::mutex> lock(mu_);
+  if (retired_)
+    return;
   bound_ = false;
   want_bind_ = true;
   inflight_ = 0;
@@ -97,6 +100,8 @@ bool TokenPainter::wants_bind() const {
 
 void TokenPainter::on_bind_result(bool ok) {
   std::lock_guard<std::mutex> lock(mu_);
+  if (retired_)
+    return;
   if (ok) {
     bound_ = true;
     want_bind_ = false;
@@ -108,10 +113,28 @@ void TokenPainter::on_bind_result(bool ok) {
   }
 }
 
+void TokenPainter::retire_locked() {
+  retired_ = true;
+  bound_ = false;
+  want_bind_ = false;
+  inflight_ = 0;
+  has_brush_ = false;
+  has_projected_ = false;
+  not_before_ = 0;
+  // outbox 留给连接层回收并交回调度器，避免认领泄漏。
+}
+
+void TokenPainter::on_bad_token() {
+  std::lock_guard<std::mutex> lock(mu_);
+  retire_locked();
+}
+
 void TokenPainter::on_paint_result(const PaintOp& op, PaintStatus status,
                                    std::uint64_t value, Tick now) {
   (void)op;
   std::lock_guard<std::mutex> lock(mu_);
+  if (retired_)
+    return;
   if (inflight_ > 0)
     --inflight_;
 
@@ -123,6 +146,9 @@ void TokenPainter::on_paint_result(const PaintOp& op, PaintStatus status,
       projected_idx_ = brush_idx_;
       projected_time_ = brush_time_;
       not_before_ = now + (value ? value : 1000);
+      break;
+    case PaintStatus::BadToken:
+      retire_locked();
       break;
     case PaintStatus::SlotInvalid:
       bound_ = false;
@@ -139,6 +165,8 @@ void TokenPainter::on_paint_result(const PaintOp& op, PaintStatus status,
 
 void TokenPainter::on_brush(std::uint32_t idx, Tick t) {
   std::lock_guard<std::mutex> lock(mu_);
+  if (retired_)
+    return;
   has_brush_ = (t != 0);
   brush_idx_ = idx;
   brush_time_ = t;
@@ -149,6 +177,8 @@ void TokenPainter::on_brush(std::uint32_t idx, Tick t) {
 
 void TokenPainter::on_lost() {
   std::lock_guard<std::mutex> lock(mu_);
+  if (retired_)
+    return;
   bound_ = false;
   want_bind_ = true;
   inflight_ = 0;

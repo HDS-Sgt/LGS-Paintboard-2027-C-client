@@ -13,7 +13,13 @@ using Tick = std::uint64_t;
 using Token = std::array<std::uint8_t, 16>;
 
 enum class Group : std::uint8_t { Paint, Repair, Sonar };
-enum class PaintStatus : std::uint8_t { Ok, Cooling, SlotInvalid, Error };
+enum class PaintStatus : std::uint8_t {
+  Ok,
+  Cooling,
+  SlotInvalid, // 2 = NO_PAINT_TOKEN
+  BadToken,    // 3 = BAD_PAINT_TOKEN：token 已失效，必须废弃
+  Error
+};
 
 struct PaintOp {
   std::uint64_t id = 0;

@@ -3,7 +3,8 @@
 // 覆盖：
 //   1. Plan::claim_repair 允许对已 done 的目标像素再次认领（旧 claim 会拒绝）；
 //   2. 末尾 16 个 repair 槽作为自由槽，其余槽绑定声纳中心；
-//   3. 绑定槽只接到自己负责中心的 op（affinity == 槽 id）；
+//   3. 绑定槽只修自己负责声纳中心覆盖区里被声纳观测为损坏/过期的点在
+//      干净且观测一致时不发无谓重画（affinity == 槽 id）；
 //   4. 自由槽仍能通过原 damaged 扫描发现并修复被破坏的像素。
 #include "paintboard/board.hpp"
 #include "paintboard/config.hpp"
@@ -158,21 +159,45 @@ int main() {
   }
   check(processed == 120, "all target pixels were painted and acked");
 
-  // 破坏一个已画好的像素：自由 repair 的 damaged 扫描必须能发现它。
-  const std::uint32_t damaged_idx = 2 * 16 + 2;
-  SonarBatch batch;
-  batch.radius = 2;
-  batch.tick = 1;
-  batch.center.push_back(damaged_idx);
-  const std::uint64_t cells =
-      2ull * batch.radius * batch.radius + 2ull * batch.radius + 1;
-  batch.color.assign(static_cast<std::size_t>(cells), 0xFF0000FFu); // red
-  board.apply_sonar(batch);
+  // 辅助：把所有 known 像素的声纳快照刷成同一个观测颜色。
+  const std::uint64_t cells = 13; // R=2
+  auto paint_sonar_snapshot = [&](std::uint32_t color, Tick tick) {
+    SonarBatch batch;
+    batch.radius = 2;
+    batch.tick = tick;
+    for (std::uint32_t y = 2; y < 12; ++y)
+      for (std::uint32_t x = 2; x < 14; ++x)
+        batch.center.push_back(y * 16 + x);
+    batch.color.assign(batch.center.size() * cells, color);
+    board.apply_sonar(batch);
+  };
+  auto count_bound_repair_ops = [&]() {
+    std::size_t n = 0;
+    for (SlotId id = 2; id <= 5; ++id)
+      for (const PaintOp& op : owned[id]->submitted())
+        if (op.group == Group::Repair)
+          ++n;
+    return n;
+  };
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+  // 目标已干净且没有损坏观测（tick=0、verify_span=0）：绑定槽不应
+  // 像旧逻辑那样无条件轮询重画中心点。
+  check(count_bound_repair_ops() == 0 && queue.size(Group::Repair) == 0,
+        "bound repair slots stay idle on clean target without observations");
+
+  // 给所有 known 像素一份与目标一致的新鲜声纳观测：不应触发修复。
+  paint_sonar_snapshot(0xFFFFFFFFu, 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  check(count_bound_repair_ops() == 0 && queue.size(Group::Repair) == 0,
+        "bound repair slots ignore clean observed pixels");
+
+  // 把整块目标观测为红色（损坏）：绑定槽与自由槽都应只针对损坏点修复。
+  paint_sonar_snapshot(0xFF0000FFu, 2);
   const SonarSnapshot sonar = board.sonar_snapshot();
 
-  // 给 repair_loop 足够时间跑到 damaged 像素。绑定槽每轮都会补充中心，
-  // 不能只看队列长度（它可能在打补丁前就已经 >=5）。
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  // 给 repair_loop 足够时间跑到 damaged 像素。
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
 
   scheduler.stop();
 
@@ -182,6 +207,7 @@ int main() {
 
   std::size_t bound_ops = 0;
   std::size_t free_ops = 0;
+  bool bound_saw_damaged = false;
   bool free_saw_damaged = false;
   for (std::size_t i = 0; i < owned.size(); ++i) {
     const SlotId id = static_cast<SlotId>(i);
@@ -191,25 +217,24 @@ int main() {
         continue;
       check(op.affinity && *op.affinity == id,
             "repair op affinity matches the dispatching slot");
+      check(op.color == 0xFFFFFFFFu, "repair repaints the target color");
       if (id >= 2 && id <= 5) {
         ++bound_ops;
+        if (op.idx < sonar.color.size() && sonar.tick[op.idx] != 0 &&
+            sonar.color[op.idx] != 0xFFFFFFFFu)
+          bound_saw_damaged = true;
       } else if (id >= 6 && id <= 21) {
         ++free_ops;
         // 自由槽只可能来自 damaged 扫描（verify_span=0 已关闭 stale）。
-        // 声纳读数与目标色不同，就说明它确实在修被破坏的像素。
         if (op.idx < sonar.color.size() && sonar.tick[op.idx] != 0 &&
             sonar.color[op.idx] != 0xFFFFFFFFu)
           free_saw_damaged = true;
-        if (op.idx == damaged_idx) {
-          free_saw_damaged = true;
-          check(op.color == 0xFFFFFFFFu,
-                "free repair repaints the target color");
-        }
       }
     }
   }
 
-  check(bound_ops >= 4, "four bound repair slots each got a sonar center");
+  check(bound_ops >= 4, "four bound repair slots each repaired a damaged point");
+  check(bound_saw_damaged, "bound repair slot repaired based on sonar damage");
   check(free_ops >= 1, "free repair slots handled damaged pixels");
   check(free_saw_damaged, "damaged pixel was repaired by a free slot");
   check(!paint_painter->submitted().empty(), "paint slot did work");

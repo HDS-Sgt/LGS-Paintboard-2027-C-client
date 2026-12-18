@@ -570,14 +570,24 @@ void NewSch1122::repair_loop() {
     const std::size_t free_limit =
         bound_ids.empty() ? limit : std::max(free_take, limit / 2);
     const std::size_t known = target_.known_idx.size();
+    const Tick last_tick = deps_.status.last_tick.load();
+    const Tick verify_span =
+        deps_.config.repair_verify_ms
+            ? static_cast<Tick>(board.rules.tps) *
+                  deps_.config.repair_verify_ms / 1000
+            : 0;
+    auto enqueue_repair = [&](std::uint32_t idx, SlotId slot,
+                              std::uint32_t priority) {
+      PaintOp op;
+      op.idx = idx;
+      op.color = target_.pix[idx];
+      op.group = Group::Repair;
+      op.priority = priority;
+      op.affinity = slot;
+      deps_.queue.push(op);
+      ++made;
+    };
     if (sonar_ok && known != 0) {
-      const Tick last_tick = deps_.status.last_tick.load();
-      const Tick verify_span =
-          deps_.config.repair_verify_ms
-              ? static_cast<Tick>(board.rules.tps) *
-                    deps_.config.repair_verify_ms / 1000
-              : 0;
-
       std::vector<std::uint32_t> damaged, stale;
       std::size_t win = deps_.config.round_cap;
       if (win > known)
@@ -610,24 +620,19 @@ void NewSch1122::repair_loop() {
             break;
           if (!plan_.claim_repair(idx))
             continue;
-          PaintOp op;
-          op.idx = idx;
-          op.color = target_.pix[idx];
-          op.group = Group::Repair;
-          op.priority = static_cast<std::uint32_t>(pass);
-          op.affinity = free_ids[free_op_cursor++ % free_ids.size()];
-          deps_.queue.push(op);
-          ++made;
+          enqueue_repair(idx, free_ids[free_op_cursor++ % free_ids.size()],
+                         static_cast<std::uint32_t>(pass));
         }
       }
       if (scanned)
         repair_cursor_ = (repair_cursor_ + scanned) % known;
     }
 
-    // 绑定槽：主动轮询自己负责的声纳中心。
-    // B>=C 时每个槽位只拿到 1 个中心（多个槽共享同一点）；
-    // B<C 时每个槽位拿一段连续块，按 repair_round_ 在块内轮转。
-    if (!bound_ids.empty()) {
+    // 绑定槽：按各自负责的声纳中心，读取中心菱形覆盖区的最新声纳读数，
+    // 只修其中与目标不符（damaged）或过期未确认（stale）的 known 像素；
+    // 不再无条件重画中心点。B>=C 时多个槽共享同一中心，靠 claim_repair
+    // 去重；每槽每轮最多入队 1 笔，按 repair_round_ 在块内轮转起点。
+    if (!bound_ids.empty() && sonar_ok && known != 0) {
       std::shared_ptr<const SonarTiling> tiles;
       {
         std::lock_guard<std::mutex> lk(sonar_mu_);
@@ -637,28 +642,69 @@ void NewSch1122::repair_loop() {
         const std::vector<std::vector<std::uint32_t>> lists =
             partition_sonar_centers(tiles->all_centers, bound_ids.size());
         ++repair_round_;
+        const std::uint32_t radius = board.rules.radius;
         for (std::size_t s = 0; s < lists.size(); ++s) {
           if (made >= deps_.config.round_cap ||
               deps_.queue.size(Group::Repair) >= limit)
             break;
-          if (lists[s].empty())
+          const std::vector<std::uint32_t>& centers = lists[s];
+          if (centers.empty())
             continue;
-          const std::uint32_t idx =
-              lists[s][repair_round_ % lists[s].size()];
-          if (idx >= target_.known.size() || !target_.known[idx])
-            continue;
-          if (!plan_.done(idx))
-            continue;
-          if (!plan_.claim_repair(idx))
-            continue;
-          PaintOp op;
-          op.idx = idx;
-          op.color = target_.pix[idx];
-          op.group = Group::Repair;
-          op.priority = 0;
-          op.affinity = bound_ids[s];
-          deps_.queue.push(op);
-          ++made;
+          const std::size_t start = repair_round_ % centers.size();
+          std::vector<std::uint32_t> stale_candidates;
+          bool queued = false;
+          for (std::size_t off = 0; off < centers.size() && !queued; ++off) {
+            const std::uint32_t center =
+                centers[(start + off) % centers.size()];
+            const std::int64_t cx = center % target_.W;
+            const std::int64_t cy = center / target_.W;
+            for (std::int64_t dy = -static_cast<std::int64_t>(radius);
+                 dy <= static_cast<std::int64_t>(radius) && !queued; ++dy) {
+              const std::int64_t span =
+                  static_cast<std::int64_t>(radius) - (dy < 0 ? -dy : dy);
+              for (std::int64_t dx = -span; dx <= span; ++dx) {
+                const std::int64_t px = cx + dx;
+                const std::int64_t py = cy + dy;
+                if (px < 0 || py < 0 || px >= target_.W ||
+                    py >= target_.H)
+                  continue;
+                const std::uint32_t p = static_cast<std::uint32_t>(
+                    py * static_cast<std::int64_t>(target_.W) + px);
+                if (p >= target_.known.size() || !target_.known[p] ||
+                    !plan_.done(p))
+                  continue;
+                if (!sonar.tick[p]) {
+                  if (verify_span && stale_candidates.size() < 4)
+                    stale_candidates.push_back(p);
+                  continue;
+                }
+                if (color_diff(sonar.color[p], target_.pix[p]) >
+                    deps_.config.repair_thresh) {
+                  if (plan_.claim_repair(p)) {
+                    enqueue_repair(p, bound_ids[s], 0);
+                    queued = true;
+                    break;
+                  }
+                  continue;
+                }
+                if (verify_span && last_tick > 0 &&
+                    sonar.tick[p] + verify_span < last_tick &&
+                    stale_candidates.size() < 4)
+                  stale_candidates.push_back(p);
+              }
+            }
+          }
+          if (!queued) {
+            for (std::uint32_t idx : stale_candidates) {
+              if (made >= deps_.config.round_cap ||
+                  deps_.queue.size(Group::Repair) >= limit)
+                break;
+              if (plan_.claim_repair(idx)) {
+                enqueue_repair(idx, bound_ids[s], 1);
+                break;
+              }
+            }
+          }
         }
       }
     }

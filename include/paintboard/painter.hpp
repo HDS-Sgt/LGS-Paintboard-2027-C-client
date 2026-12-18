@@ -14,6 +14,7 @@ struct SlotView {
   bool follow = false;
   bool bound = false;
   bool want_bind = false;
+  bool retired = false; // token 已永久废弃，重连也不再绑定
   std::uint32_t inflight = 0;
   bool has_brush = false;
   std::uint32_t brush_idx = 0;
@@ -45,6 +46,9 @@ class IPainter {
   virtual void request_bind() = 0;
   virtual bool wants_bind() const = 0;
   virtual void on_bind_result(bool ok) = 0;
+  // BAD_PAINT_TOKEN 与普通绑定失败不同：默认只结束本次绑定，具体 painter
+  // 可重载为永久废弃。这样测试替身无需实现 token 生命周期。
+  virtual void on_bad_token() { on_bind_result(false); }
   virtual void on_paint_result(const PaintOp& op, PaintStatus status,
                                std::uint64_t value, Tick now) = 0;
   virtual void on_brush(std::uint32_t idx, Tick t) = 0;
@@ -72,6 +76,7 @@ class TokenPainter final : public IPainter {
   void request_bind();
   bool wants_bind() const;
   void on_bind_result(bool ok);
+  void on_bad_token() override;
 
   // 结果、画笔与断线都由 WorkConnection 按服务器顺序喂进来。
   void on_paint_result(const PaintOp& op, PaintStatus status, std::uint64_t value,
@@ -83,6 +88,8 @@ class TokenPainter final : public IPainter {
   std::vector<PaintOp> take_outbox();
 
  private:
+  void retire_locked();
+
   const SlotId id_;
   const Group group_;
   const Token token_;
@@ -91,6 +98,7 @@ class TokenPainter final : public IPainter {
   mutable std::mutex mu_;
   bool bound_ = false;
   bool want_bind_ = true;
+  bool retired_ = false;
   std::uint32_t inflight_ = 0;
 
   // 服务器在 TICK.brush 里给出的权威画笔位置。

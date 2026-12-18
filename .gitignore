@@ -14,6 +14,8 @@
 # ============================================================
 /main
 /fake-server
+/scheduler-eval
+/scheduler_leaderboard.html
 /fake_server_cert.pem
 /fake_server_key.pem
 /paintboard_new
@@ -64,6 +66,12 @@ Release/
 *.err
 *.tmp
 /.vscode/
+
+# Python 缓存、本地备份、agent 工作记忆（不入库）
+__pycache__/
+*.pyc
+*.bak
+/.workbuddy/
 
 # 本地自签证书（按 testfiles/README.md 自行生成，不入库）
 /testfiles/probe_shutdown/cert.pem

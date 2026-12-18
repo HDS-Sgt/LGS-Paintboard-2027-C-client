@@ -19,8 +19,15 @@ APP_SRCS = src/app/cli.cpp src/app/engine.cpp src/app/main.cpp $(CLASSIC_SRCS) \
 	src/net/work_connection.cpp
 # 不含 main() 的应用层，供需要自己写 main 的集成测试复用。
 ENGINE_SRCS = $(filter-out src/app/main.cpp,$(APP_SRCS))
+# 调度器策略测评程序：真实调度器/客户端栈 + 进程内模拟服务端。
+EVAL_SRCS = testfiles/scheduler_eval.cpp src/scheduler/new_sch1122.cpp \
+	src/scheduler/sonar_tiling.cpp src/scheduler/classic_scheduler.cpp \
+	src/scheduler/target_builder.cpp src/scheduler/result_handler.cpp \
+	src/paint/queue.cpp src/board/board.cpp src/protocol/wire.cpp \
+	src/base/log.cpp src/base/clock.cpp src/paint/token_painter.cpp \
+	src/net/work_connection.cpp
 
-.PHONY: all fix-mtime test test-fake-server test-protocol test-board test-replay test-net test-queue test-painter test-classic-target test-classic-scheduler test-new-scheduler test-new-paint test-new-sonar test-new-repair test-sonar-tiling test-cli test-alternate-scheduler clean
+.PHONY: all fix-mtime test scheduler-eval eval-scheduler test-fake-server test-protocol test-board test-replay test-net test-queue test-painter test-classic-target test-classic-scheduler test-new-scheduler test-new-paint test-new-sonar test-new-repair test-sonar-tiling test-cli test-alternate-scheduler clean
 
 # 跨设备同步可能把源文件的 mtime 带成“未来时间”，make 会误判为无需重编
 # （并打印“时钟错误”警告）。发现 make 不重新编译时先跑：make fix-mtime
@@ -167,6 +174,12 @@ main: $(APP_SRCS) $(HDRS)
 	$(CXX) $(CXXFLAGS) $(APP_SRCS) -o $@.tmp $(LDLIBS)
 	mv -f $@.tmp $@
 
+scheduler-eval: $(EVAL_SRCS) $(HDRS)
+	$(CXX) $(CXXFLAGS) $(EVAL_SRCS) -o $@ $(LDLIBS)
+
+eval-scheduler: scheduler-eval
+	./scheduler-eval
+
 clean:
 	-$(MAKE) -C $(PDCURSES_DIR)/vt clean
-	rm -f main main.tmp paintboard_new fake-server fake_server_cert.pem fake_server_key.pem testfiles/protocol_test testfiles/tick_selftest testfiles/board_test testfiles/replay_main testfiles/queue_test testfiles/fake_transport_test testfiles/classic_target_test testfiles/classic_scheduler_test testfiles/new_sch1122_test testfiles/new_sch1122_sonar_test testfiles/new_sch1122_repair_test testfiles/new_sch1122_paint_test testfiles/sonar_tiling_test testfiles/cli_test testfiles/alternate_scheduler_test testfiles/fake_server_test testfiles/fake_server_cert.pem testfiles/fake_server_key.pem
+	rm -f main main.tmp paintboard_new fake-server scheduler-eval fake_server_cert.pem fake_server_key.pem testfiles/protocol_test testfiles/tick_selftest testfiles/board_test testfiles/replay_main testfiles/queue_test testfiles/fake_transport_test testfiles/classic_target_test testfiles/classic_scheduler_test testfiles/new_sch1122_test testfiles/new_sch1122_sonar_test testfiles/new_sch1122_repair_test testfiles/new_sch1122_paint_test testfiles/sonar_tiling_test testfiles/cli_test testfiles/alternate_scheduler_test testfiles/fake_server_test testfiles/fake_server_cert.pem testfiles/fake_server_key.pem

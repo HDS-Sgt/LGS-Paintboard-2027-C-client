@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace paintboard {
@@ -44,6 +45,10 @@ Url parse_url(const std::string& url, const std::string& fallback_host,
 }
 
 } // namespace
+
+WebSocketClosed::WebSocketClosed(std::uint16_t code)
+    : std::runtime_error("websocket closed (code " + std::to_string(code) + ")"),
+      code_(code) {}
 
 struct TcpTransport::Impl {
   std::string host;
@@ -89,7 +94,7 @@ std::optional<std::vector<std::uint8_t>> TcpTransport::recv(
       return protocol::zstd_decode_one(frame);
     }
     if (got == 2) {
-      throw std::runtime_error("websocket closed by peer");
+      throw WebSocketClosed(impl_->socket->close_code);
     }
     if (std::chrono::steady_clock::now() >= deadline) return std::nullopt;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));

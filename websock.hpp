@@ -521,6 +521,19 @@ struct tcSocket {
       return frame{fin, op, std::move(dat)};
    }
 
+   // 对端 Close 帧的载荷：前 2 字节大端是关闭码；空载荷记 1005，
+   // 只有 1 字节属于协议错误记 1002（RFC 6455 §7.1.5 / §7.4）。
+   unsigned short close_code = 0;
+
+   fn note_close(const stream &dat) {
+      if(dat.size() >= 2)
+         close_code = (unsigned short)(((unsigned)dat[0] << 8) | dat[1]);
+      else if(dat.empty())
+         close_code = 1005;
+      else
+         close_code = 1002;
+   }
+
    optional<stream> recvbin() {
       stream msg;
       bool frag = false;
@@ -545,6 +558,7 @@ struct tcSocket {
          }
          if(f.op == 1) throw runtime_error("Unexpected text message");
          if(f.op == 8) {                    // close：回一个 close 就结束
+            note_close(f.dat);
             sendframe(8, f.dat);
             return std::nullopt;
          }
@@ -647,7 +661,7 @@ struct tcSocket {
             continue;
          }
          if(op == 1) throw runtime_error("Unexpected text message");
-         if(op == 8) { sendframe(8, dat); ret 2; }
+         if(op == 8) { note_close(dat); sendframe(8, dat); ret 2; }
          if(op == 9) { sendframe(10, dat); continue; }
          // op == 10: pong，忽略
       }

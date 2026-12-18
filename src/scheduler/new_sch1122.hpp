@@ -75,7 +75,7 @@ class NewSch1122 final : public IScheduler {
   bool paint_verbose_ = false;
 
   std::size_t repair_cursor_ = 0;
-  // 绑定 repair 每轮各发 1 个中心；分块时用它轮转块内中心。
+  // 绑定 repair 每轮按它负责的声纳中心区扫描损坏点；分块时用它轮转起点。
   std::uint64_t repair_round_ = 0;
 
   // 声纳密铺快照：由 sonar_loop 重建，step/is_sonar_post 只读。

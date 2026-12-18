@@ -5,10 +5,23 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace paintboard {
+
+// 对端发送了 WebSocket Close 帧；code 是 RFC 6455 关闭码（如 4005）。
+// 不是 Close 帧导致的 TLS/TCP 断开仍以普通 std::runtime_error 抛出。
+class WebSocketClosed : public std::runtime_error {
+ public:
+  explicit WebSocketClosed(std::uint16_t code);
+
+  std::uint16_t code() const noexcept { return code_; }
+
+ private:
+  std::uint16_t code_;
+};
 
 // 一条完整的 WebSocket 二进制消息，已解压为协议载荷。
 class ITransport {

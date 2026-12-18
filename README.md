@@ -22,7 +22,7 @@
 |---|---|
 | paint | 目标 bbox 切成近方形矩形块，块内逐行蛇形；`blocks <= slots` 时一块一个 paint token，否则每槽连续负责多块；`--paint-loop` 重刷也只重画本块。 |
 | sonar | 菱形声纳按 `π=(R+1)+Ri` 的格密铺（每个中心覆盖 `2R²+2R+1` 个格），每个 sonar 槽负责连续块并蛇形扫；中心必须落在目标像素上，漏覆盖的 known 像素用自身中心补射。 |
-| repair | 末尾 16 个 repair 槽保持自由，按原来的 damaged/stale 全局扫描；其余 repair 槽绑定声纳中心（槽少时连续分块，槽多时多槽共享中心），每轮主动重画自己的中心。 |
+| repair | 末尾 16 个 repair 槽保持自由，按全局 damaged/stale 扫描；其余 repair 槽绑定声纳中心分区（槽少时连续分块，槽多时多槽共享中心），按自己中心菱形覆盖区的最新声纳读数只修 damaged/stale 的 known 像素，不再无条件重画中心点。 |
 
 `NewSch1122` 的 paint 每波预算会自动抬到块数（`max(round_cap, blocks)`），避免 `blocks > round_cap` 时只有最上面几行块被服务。设 `IKAPB_PAINT_LOG=1` 可打印 grid、块矩形、每槽首末像素、入队顺序和每轮计数。
 
@@ -147,7 +147,7 @@ cmp /tmp/board.ppm .protocol/public_board.ppm
 
 ### 本地假服务端
 
-总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端同时实现 `/ws?public=0` 工作连接和 `/ws?public=1` 公共流：维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；公共连接先收 `RULES`，再收 `SNAPSHOT`（codec 1）和后续 `PUBLIC` 增量。公共流**立即推送**，不模拟线上 `public_delay_ms`。不注入竞争者、不断线。可选的 `--frame-port` 另开一个只监听 `127.0.0.1` 的只读 BMP 看图端点，不参与协议。
+总入口见 [QUICKSTART.md](QUICKSTART.md)；下面只列独立进程和自动测试两种用法。假服务端定位为**理想网络状态**的对照端：同时实现 `/ws?public=0` 工作连接和 `/ws?public=1` 公共流，维护共享画布、每 uid 画笔、冷却、槽位绑定和声纳，严格校验 BATCH；零延迟、有序、不丢包、不断线、无限流、不注入竞争者。工作连接每条 BATCH 同步回一条 TICK；公共连接先收 `RULES`，再收 `SNAPSHOT`（codec 1），之后版本一变化就由事件唤醒立即推送 `PUBLIC` 增量，不模拟线上 `public_delay_ms` 与消息令牌桶。可选的 `--frame-port` 另开一个只监听 `127.0.0.1` 的只读网页端：`GET /` 是仅显示画布的页面，`GET /frame.raw` 输出原始 RGBA 像素（带 `?v=` 版本条件，未变化时 304）。不参与协议。
 
 **独立进程**：
 
@@ -179,7 +179,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 # PDCursesMod 随仓库放在 .deps/，make 自动编译；CSV 每行 flush，会影响吞吐）
 ./fake-server --tui --trace /tmp/fake_trace.csv
 
-# 可选的本地看图页面：只监听 127.0.0.1，返回当前画布 BMP
+# 可选的本地网页画布：只监听 127.0.0.1，只显示当前画布
 ./fake-server --frame-port 18444
 # 浏览器打开 http://127.0.0.1:18444/
 # 或直接取图：http://127.0.0.1:18444/frame.bmp?scale=2
@@ -188,7 +188,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 `--tui` 显示监听地址、连接状态、BATCH/TICK 计数、OK/冷却/无效计数、实时速率、最近操作和画布缩略图。终端不支持 curses 时自动退回无界面模式。`--trace` 的列固定为
 `t_us,event,slot,uid,idx,color,status,value,tick,a,b,detail`：`event` 取值见 `fake_server/fake_server.hpp` 的 `TraceKind`（`RULES`/`CLIENT_CONNECT`/`BATCH_RECV`/`BIND`/`BIND_LOST`/`PAINT_OK`/`PAINT_COOLING`/`SONAR`/`TICK_SENT`/`SNAPSHOT_SENT`/`PUBLIC_SENT`/`ERROR` 等），`t_us` 与 `brush.t`、冷却值同源（服务器 UNIX 微秒）。
 
-`--frame-port N` 是给人看的调试接口：只绑定 `127.0.0.1`，`GET /` 返回每秒自动刷新的页面，`GET /frame.bmp` 返回 24-bit BMP，`?scale=N`（1–16）做最近邻缩小；`--frame-port 0` 用临时端口并打印实际地址。它和 TLS/WebSocket 的 `public=1` 完全独立，不能用来验证 `SNAPSHOT`/`PUBLIC` 解析，也不能通过它绘画。
+`--frame-port N` 是给人看的调试接口：只绑定 `127.0.0.1`，`GET /` 返回**仅显示画布**的页面（黑底、等比铺满视口、像素锐利；通过 `ws://…/frame.ws` 实时推送，画布一变服务端立刻下发一帧，WebSocket 不可用时自动退回 100ms 轮询），`GET /frame.ws` 是网页用的纯 WebSocket 推送端点（二进制帧：16 字节头 `w u32/h u32/version u64` 小端 + RGBA），`GET /frame.raw` 返回原始 RGBA（响应头带 `X-Board-Width`/`X-Board-Height`/`X-Board-Version`），带 `?v=<版本>` 且画布未变时返回 `304 Not Modified`。旧的 `GET /frame.bmp`（24-bit BMP，`?scale=N` 1–16 最近邻缩小）仍保留兼容。`--frame-port 0` 用临时端口并打印实际地址。它和 TLS/WebSocket 的 `public=1` 完全独立，不能用来验证 `SNAPSHOT`/`PUBLIC` 解析，也不能通过它绘画。
 
 **自动测试**：
 
@@ -199,6 +199,64 @@ make test-fake-server
 它构建 `testfiles/fake_server_test`，跑直接状态机测试、公共流 `SNAPSHOT`/`PUBLIC`/带 `since` 补发测试，以及一个 NewSch1122 的 16×16 端到端场景；端到端同时开公共观察连接，最终断言服务端画布和公共流画面都逐像素等于目标图。测试显式使用 `NewSch1122`；当前默认调度器也是 `NewSch1122`。
 
 证书默认生成在仓库根目录：`fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
+
+### 调度器策略测评（scheduler-eval）
+
+`testfiles/scheduler_eval.cpp` 是一个离线测评程序：**被测的是真实客户端栈**（`WorkConnection` + `Board` + `TokenPainter` + `ClassicScheduler`/`NewSch1122`），只把传输层换成进程内模拟服务端（`ITransport` 直接对接协议编解码；RULES/TICK/BATCH、每 uid 冷却、声呐菱形反馈与假服务端一致），因此不需要证书、端口和外部进程，可反复扫描槽位分配与调度器。
+
+```bash
+make scheduler-eval          # 生成根目录 ./scheduler-eval
+./scheduler-eval             # 默认：5 个调度器 × fill/attack/burst 三场景
+./scheduler-eval --scheduler newsch1122 --scenarios attack
+./scheduler-eval --help
+```
+
+**对照调度器（测评专用，不接入生产 Engine/CLI）**：
+
+| 名称 | 来源 / 定位 | 移植的调度主干 | 未移植 / 不适用 |
+| --- | --- | --- | --- |
+| `ref-py` | `concertb/lgs-paintboard-2027-py` | 单池（所有槽位不分角色）；蛇形首遍连续切片；铺满后切声呐密铺巡检；`suspects` 96 格内最近优先修复、附近可疑点未冷却则原地等；否则巡逻自己的中心 | 乐观冷却（发送即推进 ready）、往返蛇形、公共流观察连接、guard↔paint 大面积回退（32×24 默认目标不触发） |
+| `ref-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan` | Hilbert 序切片；单池；空闲后全局最近修复（对应其层内 `base+distance` 拍卖）；否则巡逻声呐中心（侦察） | 分层目标/视觉权重瓦片/前后景交接/邻域协防/选址搬迁/尺寸自适应/运行期 Policy（单层合成目标无对应物） |
+| `naive` | 行序轮询基线（RoundRobin 语义） | 行序全局队列按 `p + k·S` 分给槽位，正确冷却检查 | 无修复、无声呐、无蛇形；用于代表最朴素脚本与仓库里的 `RoundRobinScheduler` 脚手架水平 |
+| 未测：`zhwapp/ZH-LSPaintboard` | 2024 年旧 HTTP API | — | 逐像素 `POST` + `sleep(30)`，与 2027 协议不可比 |
+| 未测：`Kaumkly/LGS-2027-MzNo1` | TS，2026 旧线格式 | — | 调度主链路（Todo Phase 2–6）未实现 |
+
+> 说明：`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，用于策略对比；它们是近似移植（见上表"未移植"），不是原项目代码。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / naive`。
+
+三个场景（都先完成绑定，再进入阶段 1 铺满目标）：
+
+| 场景 | 做什么 | 主要指标 |
+| --- | --- | --- |
+| `fill` | 空画布铺满合成彩色目标（或 `--image` 指定图片），只用 paint 槽位 | `fill_ms` / `t50` / `t90`、`ok/s`、冷却率、`noop%`、平均跳距 `hop` |
+| `attack` | 铺满后在窗口内按 `--corrupt-rate` 持续随机覆盖 known 像素（模拟竞争者） | 修复延迟 `n/mean/p95/max`（任意组落笔把像素恢复成目标色的时间，含声呐顺带修复）、脏像素 `avg/max/end`、各分组 ok 数、声呐覆盖率 |
+| `burst` | 铺满后每 `--burst-period-ms` 一次性覆盖 `--burst-size` 个像素 | 每次爆发恢复时间 `n/mean/max`、未恢复次数 `unrecovered`，以及修复延迟/残留 |
+
+默认参数：32×24 合成目标、槽位 `paint/repair/sonar = 16/20/4`、等效时间 `paint_ms=250 repair_ms=500 sonar_ms=800 verify_ms=60000`、冷却 `c0=1s k=0.1s/px`、`--corrupt-rate 10`、爆发 `30px / 20s`。
+
+- **时间加速 `--scale`**：默认 `0.05`（20 倍速），冷却与调度器循环间隔按同一系数等比缩小，报告中的耗时都换算回**等效毫秒**（与线上同尺度）；`--scale 1` 为真实时间。注意调度器内部有固定的 20ms 重排时间（`retry.due = qnow + 20000`），`--scale` 过小会放大它带来的失真（实测 ≤0.02 时 Classic 首轮明显偏慢），做精确绝对值对比请用 `--scale 0.25` 或 `1`。
+- **扫描槽位分配**：例如 `./scheduler-eval --scenarios attack --paint-slots 16 --repair-slots 24 --sonar-slots 8 --corrupt-rate 5`，或配合 `--csv out.csv` 跑多组后汇总。
+- **`--verbose`** 会把调度器/连接日志和每个槽位的 OK 数打到终端，便于定位“某个槽位被饿死”这类问题（默认静默，只输出结果表）。
+- 当前默认参数下的一次观察（仅作示例，不是断言）：NewSch1122 首轮铺满比 Classic 快约 15%（矩形分块+蛇形，跳距 1.0 vs 1.4）；`attack` 中 Classic 的 `ok[repair]=0`（其 `repair_loop` 调 `plan_.claim()` 会拒绝已 `done` 的像素，只能靠声呐落笔顺带覆盖），NewSch1122 的 sonar 槽位 OK 数分布明显偏斜（`sonar_loop` 的队列上限 `sk*4` + 按槽位顺序补发导致靠前槽位占满队列），可结合 `--verbose` 的按槽统计复现。
+
+**可视化与综合量化**（`tools/scheduler_report.py`，纯 Python 标准库）：读取一次或多次 `scheduler-eval --csv` 的输出，按 `(scenario, paint/repair/sonar 槽位, scale)` 分组做归一化评分，并生成单文件 HTML 报告（综合评分表、维度条形图、雷达图、关键原始指标、多配置热力总览、评分模型说明）。
+
+```bash
+make scheduler-eval
+./scheduler-eval --csv /tmp/eval_default.csv
+python3 tools/scheduler_report.py /tmp/eval_default.csv --html scheduler_report.html --csv scored.csv
+# 多 seed：把多个 CSV 一起传入，自动聚合为均值 ±标准差
+python3 tools/scheduler_report.py run_seed*.csv --html scheduler_report.html
+```
+
+评分规则：每个评分组内做方向归一化（cost = `best/x`，gain = `x/best`，百分比型 = `1−x/100` 或 `x/100`，恢复率为绝对 0–1），再按维度权重求**加权几何平均**（×100，对短板敏感）。通用维度 = 吞吐 `ok_per_s`(1.0)、冷却效率(0.6)、空转效率(0.6)、局部性 `avg_hop`(0.6)；`fill` = 铺满耗时(1.2)、p90(0.5)；`attack` = 战损恢复率(1.3)、修复均值(0.8)、p95(0.8)、修复槽产出(0.6)、声呐覆盖(0.4)；`burst` = 爆发恢复率(1.4)、恢复均值(0.8)、最大(0.6)、未恢复次数(1.0)。修复延迟类维度会乘覆盖因子（`min(1, repair_n/corruptions)` 或 `burst_n/(burst_n+unrecovered)`），避免“修得少 → 样本少 → 均值低 → 反超”的幸存者偏差；权重可在脚本顶部 `COMMON_DIMS`/`SCENARIO_DIMS` 调整。跨组（槽位数 / 场景 / scale 不同）总分不可直接比较，槽位分配扫描请看多配置热力总览与关键原始指标。
+
+**排行榜（Artificial Analysis 风格，单页）**：把多个 seed 的 CSV 一起传入，生成单一榜单页：
+
+```bash
+python3 tools/scheduler_leaderboard.py run_seed*.csv --html scheduler_leaderboard.html
+```
+
+输出：**综合指数**（场景加权：首遍铺满 30% + 持续抗扰 45% + 突发恢复 25%，0–100）、3 seed 的 95% CI、排名卡（分场景得分条）、排行榜表（首遍耗时 / 抗扰与突发得分 / 吞吐 / 局部性 / 修复 p95）、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。
 
 后续加竞争者时有一条硬约束：**竞争者的写入只能修改服务端画布，不能作为 `TICK` 结果返回给客户端**。`TICK.results` 与客户端发送的 BATCH 记录严格一一对应（先 bind 后 paint，没有请求 id）；把外部写入插进结果队列会让客户端按 `pend_` 顺序错配，把别人的状态当成自己的绑定/绘画结果。竞争者造成的覆盖，只能像真实服务器一样通过后续声纳（以及延迟的公共画面）被客户端观察到。
 

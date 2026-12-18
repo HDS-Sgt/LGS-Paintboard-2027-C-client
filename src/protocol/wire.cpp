@@ -83,8 +83,9 @@ PaintStatus map_status(std::uint8_t code) {
     case 1:
       return PaintStatus::Cooling;
     case 2:
-    case 3:
       return PaintStatus::SlotInvalid;
+    case 3:
+      return PaintStatus::BadToken;
     default:
       return PaintStatus::Error;
   }

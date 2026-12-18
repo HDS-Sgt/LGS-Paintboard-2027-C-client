@@ -1,8 +1,11 @@
 // 独立假服务端：真实 TLS/WebSocket/zstd，处理 /ws?public=0 和 /ws?public=1。
 //
-// 工作连接实现绑定/绘画/冷却/声纳；公共连接先收 RULES，再收 SNAPSHOT
-// （codec 1）和后续 PUBLIC 增量。不注入竞争者；公共流立即推送，不模拟
-// public_delay_ms。测试和独立进程共用这一份实现。
+// 定位是「理想网络状态」的服务端：零延迟、不丢包、不乱序、不合并、不断线、
+// 无限流（不模拟线上 public_delay_ms / 消息令牌桶 / 429 / 4003 / 4004），
+// 也只有一个写入者（不注入竞争者）。工作连接每条 BATCH 同步回一条 TICK；
+// 公共流在版本变化时经唤醒管道立即推送，RULES/SNAPSHOT/PUBLIC 严格按序。
+// 仅保留协议本身的校验（非法 BATCH → 4000/4002）和默认关闭的
+// work_close_code 测试注入。测试和独立进程共用这一份实现。
 #pragma once
 
 #include "paintboard/types.hpp"
@@ -13,6 +16,7 @@
 #include <openssl/ssl.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -26,6 +30,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -212,6 +217,8 @@ struct FakeServerConfig {
   std::string trace_path; // 空 = 不写 CSV；非空时追加到文件
   bool frame_enabled = false;   // 可选的本地只读看图端点
   std::uint16_t frame_port = 0; // 0 = 临时端口（仅 frame_enabled 时）
+  // 非 0：工作连接发完 RULES 后立即用该关闭码断开（测试客户端关闭码路径）。
+  std::uint16_t work_close_code = 0;
 };
 
 class FakeServer {
@@ -302,6 +309,19 @@ class FakeServer {
     if (config_.frame_enabled && !start_frame_listener(error))
       return false;
 
+    // 公共流即时推送用的唤醒管道（读/写端都非阻塞）。
+    if (::pipe(public_wake_) != 0) {
+      error = "public wake pipe failed";
+      return false;
+    }
+    for (int end : public_wake_) {
+      const int flags = ::fcntl(end, F_GETFL, 0);
+      if (flags < 0 || ::fcntl(end, F_SETFL, flags | O_NONBLOCK) != 0) {
+        error = "public wake pipe fcntl failed";
+        return false;
+      }
+    }
+
     thread_ = std::thread([this] { run(); });
     if (frame_listen_fd_ >= 0)
       frame_thread_ = std::thread([this] { run_frame_server(); });
@@ -318,6 +338,11 @@ class FakeServer {
       thread_.join();
     if (frame_thread_.joinable())
       frame_thread_.join();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      frame_cv_.notify_all();
+    }
+    join_frame_ws_workers();
 
     std::vector<ClientWorker> clients;
     {
@@ -345,6 +370,12 @@ class FakeServer {
     if (frame_listen_fd_ >= 0) {
       ::close(frame_listen_fd_);
       frame_listen_fd_ = -1;
+    }
+    for (int& end : public_wake_) {
+      if (end >= 0) {
+        ::close(end);
+        end = -1;
+      }
     }
     if (context_) {
       SSL_CTX_free(context_);
@@ -552,6 +583,23 @@ class FakeServer {
     return base_us_ + static_cast<std::uint64_t>(elapsed.count());
   }
 
+  void notify_public_locked() {
+    if (public_wake_[1] >= 0) {
+      const char byte = 1;
+      const ssize_t ignored = ::write(public_wake_[1], &byte, 1);
+      (void)ignored; // 管道满说明已有未消费通知，无需再写
+    }
+    frame_cv_.notify_all();
+  }
+
+  void drain_public_wake() {
+    if (public_wake_[0] < 0)
+      return;
+    char buf[128];
+    while (::read(public_wake_[0], buf, sizeof(buf)) > 0) {
+    }
+  }
+
   void set_error_locked(const std::string& text) {
     if (error_.empty())
       error_ = text;
@@ -665,6 +713,7 @@ class FakeServer {
 
     TickEvent event;
     event.tick = ++tick_;
+    bool public_changed = false;
     event.results.reserve(binds.size() + paints.size());
 
     for (const Bind& bind : binds) {
@@ -765,6 +814,7 @@ class FakeServer {
             PublicChange{public_version_, paint.idx, paint.color});
         if (public_changes_.size() > kPublicLogLimit)
           public_changes_.pop_front();
+        public_changed = true;
       }
       brush.has = true;
       brush.idx = paint.idx;
@@ -813,6 +863,8 @@ class FakeServer {
     }
 
     ++ticks_;
+    if (public_changed)
+      notify_public_locked();
     out = std::move(event);
     return true;
   }
@@ -924,44 +976,47 @@ class FakeServer {
   }
 
   PublicSend send_public_updates(SSL* ssl, std::uint64_t& cursor) {
-    std::vector<PublicChange> changes;
-    std::uint64_t version = 0;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      version = public_version_;
-      if (cursor == version)
-        return PublicSend::Ok;
-      if (cursor > version || public_changes_.empty() ||
-          public_changes_.front().version > cursor + 1)
-        return PublicSend::NeedSnapshot;
-      for (const PublicChange& change : public_changes_) {
-        if (change.version > cursor) {
-          changes.push_back(change);
-          if (changes.size() >= 4096)
-            break;
+    // 理想网络：一次把积压的 PUBLIC 全部连续推完，不按轮询周期分批。
+    for (;;) {
+      std::vector<PublicChange> changes;
+      std::uint64_t version = 0;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        version = public_version_;
+        if (cursor == version)
+          return PublicSend::Ok;
+        if (cursor > version || public_changes_.empty() ||
+            public_changes_.front().version > cursor + 1)
+          return PublicSend::NeedSnapshot;
+        for (const PublicChange& change : public_changes_) {
+          if (change.version > cursor) {
+            changes.push_back(change);
+            if (changes.size() >= 4096)
+              break;
+          }
         }
       }
-    }
-    if (changes.empty())
-      return PublicSend::NeedSnapshot;
-    for (std::size_t i = 0; i < changes.size(); ++i) {
-      if (changes[i].version != cursor + 1 + i)
+      if (changes.empty())
         return PublicSend::NeedSnapshot;
+      for (std::size_t i = 0; i < changes.size(); ++i) {
+        if (changes[i].version != cursor + 1 + i)
+          return PublicSend::NeedSnapshot;
+      }
+      const std::uint64_t to = changes.back().version;
+      const auto payload = encode_public(changes, cursor);
+      const auto wire = protocol::zstd_encode(payload);
+      if (!send_frame(ssl, 2, wire))
+        return PublicSend::Error;
+      cursor = to;
+      std::lock_guard<std::mutex> lock(mu_);
+      emit_trace_locked(TraceKind::PublicSent, 0, 0, 0, 0, 0,
+                        static_cast<std::uint64_t>(changes.size()), to, 0, 0);
     }
-    const std::uint64_t to = changes.back().version;
-    const auto payload = encode_public(changes, cursor);
-    const auto wire = protocol::zstd_encode(payload);
-    if (!send_frame(ssl, 2, wire))
-      return PublicSend::Error;
-    cursor = to;
-    std::lock_guard<std::mutex> lock(mu_);
-    emit_trace_locked(TraceKind::PublicSent, 0, 0, 0, 0, 0,
-                      static_cast<std::uint64_t>(changes.size()), to, 0, 0);
-    return PublicSend::Ok;
   }
 
   // ---------- Optional plain-HTTP frame endpoint ----------
-  // 只监听 127.0.0.1，返回当前画布的 24-bit BMP；用于本地浏览器看图，
+  // 只监听 127.0.0.1：/ 返回仅显示画布的网页，/frame.raw 返回原始 RGBA，
+  // /frame.bmp 保留 24-bit BMP 兼容旧用法；用于本地浏览器看图，
   // 不参与 2027 协议，也不能通过它绘画。
 
   bool start_frame_listener(std::string& error) {
@@ -1020,12 +1075,15 @@ class FakeServer {
   static bool send_http_response(int fd, const std::string& status,
                                  const std::string& content_type,
                                  std::span<const std::uint8_t> body,
-                                 std::uint64_t version) {
+                                 std::uint64_t version,
+                                 const std::string& extra_headers = {}) {
     std::string head = "HTTP/1.1 " + status + "\r\n";
-    head += "Content-Type: " + content_type + "\r\n";
+    if (!content_type.empty())
+      head += "Content-Type: " + content_type + "\r\n";
     head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
     head += "Cache-Control: no-store\r\n";
     head += "X-Board-Version: " + std::to_string(version) + "\r\n";
+    head += extra_headers;
     head += "Connection: close\r\n\r\n";
     return plain_send_all(fd, head.data(), head.size()) &&
            (body.empty() || plain_send_all(fd, body.data(), body.size()));
@@ -1068,38 +1126,157 @@ class FakeServer {
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>fake-server frame</title>
+<title>canvas</title>
 <style>
-  body { background:#15171a; color:#d8dee9; font:14px system-ui,sans-serif;
-         margin:1.25rem; }
-  h1 { font-size:1rem; font-weight:600; margin:0 0 .75rem; }
-  .bar { display:flex; gap:.5rem; align-items:center; margin-bottom:.75rem; }
-  button { background:#2b3038; color:inherit; border:1px solid #3c4350;
-           border-radius:4px; padding:.25rem .6rem; cursor:pointer; }
-  button:hover { background:#363d48; }
-  img { image-rendering:pixelated; max-width:100%; border:1px solid #3c4350;
-        background:#000; }
+  html, body { margin:0; width:100%; height:100%; background:#000;
+               overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; image-rendering:pixelated;
+           image-rendering:crisp-edges; background:#000; }
 </style>
-<h1>fake-server 当前画布</h1>
-<div class="bar">
-  <span>缩放</span>
-  <button onclick="setScale(1)">1x</button>
-  <button onclick="setScale(2)">2x</button>
-  <button onclick="setScale(4)">4x</button>
-  <span id="status">每秒刷新</span>
-</div>
-<img id="frame" alt="current canvas">
+<canvas id="view"></canvas>
 <script>
-  const img = document.getElementById('frame');
-  let scale = 2;
-  function tick() {
-    img.src = '/frame.bmp?scale=' + scale + '&t=' + Date.now();
+(() => {
+  const view = document.getElementById('view');
+  const ctx = view.getContext('2d', { alpha: false });
+  let version = -1;
+  let pollTimer = 0;
+  let wsAttempts = 0;
+
+  function fit() {
+    if (!view.width || !view.height) return;
+    const scale = Math.min(window.innerWidth / view.width,
+                           window.innerHeight / view.height);
+    view.style.width = Math.round(view.width * scale) + 'px';
+    view.style.height = Math.round(view.height * scale) + 'px';
   }
-  function setScale(v) { scale = v; tick(); }
-  tick();
-  setInterval(tick, 1000);
+  window.addEventListener('resize', fit);
+
+  function show(w, h, bytes) {
+    if (!w || !h || bytes.byteLength !== w * h * 4) return;
+    if (view.width !== w || view.height !== h) {
+      view.width = w;
+      view.height = h;
+      fit();
+    }
+    ctx.putImageData(new ImageData(bytes, w, h), 0, 0);
+  }
+
+  // 实时推送：画布一变化，服务端立刻下发一帧（16B 头 + RGBA）。
+  function connect() {
+    let ws;
+    try {
+      ws = new WebSocket('ws://' + location.host + '/frame.ws');
+    } catch (e) {
+      startPolling();
+      return;
+    }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { wsAttempts = 0; };
+    ws.onmessage = (ev) => {
+      const buf = ev.data;
+      if (!(buf instanceof ArrayBuffer) || buf.byteLength < 16) return;
+      const dv = new DataView(buf);
+      show(dv.getUint32(0, true), dv.getUint32(4, true),
+           new Uint8ClampedArray(buf, 16));
+      version = Number(dv.getBigUint64(8, true));
+    };
+    ws.onclose = () => {
+      wsAttempts += 1;
+      if (wsAttempts >= 3) {
+        // 推送通道建立不起来时退回轮询，保证仍能看到画布。
+        startPolling();
+        return;
+      }
+      setTimeout(connect, 300 * wsAttempts);
+    };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  }
+
+  // 兜底：每 100ms 拉取一次 /frame.raw（版本未变时服务端返回 304）。
+  async function startPolling() {
+    if (pollTimer) return;
+    const poll = async () => {
+      try {
+        const url = version >= 0 ? '/frame.raw?v=' + version : '/frame.raw';
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.status === 200) {
+          const w = Number(res.headers.get('X-Board-Width')) || 0;
+          const h = Number(res.headers.get('X-Board-Height')) || 0;
+          const buf = await res.arrayBuffer();
+          if (w > 0 && h > 0 && buf.byteLength === w * h * 4) {
+            show(w, h, new Uint8ClampedArray(buf));
+            version = Number(res.headers.get('X-Board-Version')) || 0;
+          }
+        } else if (res.status === 304) {
+          version = Number(res.headers.get('X-Board-Version')) || version;
+        }
+      } catch (e) {
+        // 服务端暂未就绪或请求失败：保持当前画面，稍后重试。
+      }
+      pollTimer = setTimeout(poll, 100);
+    };
+    poll();
+  }
+
+  connect();
+})();
 </script>
 </html>)HTML";
+  }
+
+  // 按 key=value 解析查询串里的无符号整数；缺省或格式错误返回 false。
+  static bool query_u64(const std::string& query, const char* key,
+                        std::uint64_t& out) {
+    const std::size_t key_len = std::strlen(key);
+    std::size_t pos = 0;
+    while (pos <= query.size()) {
+      const std::size_t end = query.find('&', pos);
+      const std::string part =
+          query.substr(pos, end == std::string::npos ? std::string::npos
+                                                     : end - pos);
+      if (part.size() > key_len && part.compare(0, key_len, key) == 0 &&
+          part[key_len] == '=') {
+        const char* text = part.c_str() + key_len + 1;
+        char* tail = nullptr;
+        const unsigned long long value = std::strtoull(text, &tail, 10);
+        if (tail && *tail == '\0') {
+          out = static_cast<std::uint64_t>(value);
+          return true;
+        }
+        return false;
+      }
+      if (end == std::string::npos)
+        break;
+      pos = end + 1;
+    }
+    return false;
+  }
+
+  // 当前画布的原始 RGBA（每像素 4 字节，行优先从上到下），供网页端直接
+  // 写入 ImageData，避免每帧重新编码 BMP。
+  std::vector<std::uint8_t> frame_raw(std::uint32_t& w, std::uint32_t& h,
+                                      std::uint64_t& version) const {
+    std::vector<std::uint32_t> canvas;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      canvas = canvas_;
+      version = public_version_;
+    }
+    w = config_.width;
+    h = config_.height;
+    const std::size_t pixels = static_cast<std::size_t>(w) * h;
+    if (w == 0 || h == 0 || canvas.size() < pixels)
+      return {};
+    std::vector<std::uint8_t> out(pixels * 4);
+    for (std::size_t i = 0; i < pixels; ++i) {
+      const std::uint32_t color = canvas[i];
+      out[i * 4] = static_cast<std::uint8_t>((color >> 16) & 0xFF);     // R
+      out[i * 4 + 1] = static_cast<std::uint8_t>((color >> 8) & 0xFF);  // G
+      out[i * 4 + 2] = static_cast<std::uint8_t>(color & 0xFF);         // B
+      out[i * 4 + 3] = 0xFF;                                            // A
+    }
+    return out;
   }
 
   std::vector<std::uint8_t> frame_bmp(unsigned scale,
@@ -1154,58 +1331,278 @@ class FakeServer {
     return bmp;
   }
 
-  void handle_frame_client(int fd) {
+  // 从 HTTP 请求头里按名字取一个值（不区分大小写）。
+  static std::string header_value(const std::string& request,
+                                  const char* name) {
+    const std::size_t name_len = std::strlen(name);
+    std::size_t pos = request.find("\r\n");
+    while (pos != std::string::npos) {
+      pos += 2;
+      const std::size_t end = request.find("\r\n", pos);
+      if (end == std::string::npos)
+        break;
+      const std::string line = request.substr(pos, end - pos);
+      const std::size_t colon = line.find(':');
+      if (colon != std::string::npos && colon == name_len) {
+        bool equal = true;
+        for (std::size_t i = 0; i < name_len && equal; ++i)
+          equal = std::tolower(static_cast<unsigned char>(line[i])) ==
+                  std::tolower(static_cast<unsigned char>(name[i]));
+        if (equal) {
+          std::size_t start = colon + 1;
+          while (start < line.size() &&
+                 (line[start] == ' ' || line[start] == '\t'))
+            ++start;
+          std::size_t stop = line.size();
+          while (stop > start &&
+                 (line[stop - 1] == ' ' || line[stop - 1] == '\t'))
+            --stop;
+          return line.substr(start, stop - start);
+        }
+      }
+      pos = end;
+    }
+    return {};
+  }
+
+  // 发送一个未掩码的二进制 WebSocket 帧（服务端→浏览器）。
+  static bool send_ws_binary(int fd, const std::uint8_t* data,
+                             std::size_t size) {
+    std::uint8_t head[10];
+    std::size_t head_len = 0;
+    head[0] = 0x82; // FIN + binary
+    if (size < 126) {
+      head[1] = static_cast<std::uint8_t>(size);
+      head_len = 2;
+    } else if (size <= 0xFFFF) {
+      head[1] = 126;
+      head[2] = static_cast<std::uint8_t>((size >> 8) & 0xFF);
+      head[3] = static_cast<std::uint8_t>(size & 0xFF);
+      head_len = 4;
+    } else {
+      head[1] = 127;
+      for (int i = 0; i < 8; ++i)
+        head[2 + i] = static_cast<std::uint8_t>(
+            (static_cast<std::uint64_t>(size) >> (56 - 8 * i)) & 0xFF);
+      head_len = 10;
+    }
+    return plain_send_all(fd, head, head_len) &&
+           (size == 0 || plain_send_all(fd, data, size));
+  }
+
+  // 非阻塞检查对端连接是否仍然存活；收到 Close 就回一个 Close 并结束。
+  static bool ws_peer_alive(int fd) {
+    std::uint8_t buf[256];
+    while (true) {
+      const ssize_t got = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+      if (got == 0)
+        return false;
+      if (got < 0) {
+        if (errno == EINTR)
+          continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+          return true;
+        return false;
+      }
+      if ((buf[0] & 0x0F) == 8) {
+        const std::uint8_t close_frame[4] = {0x88, 0x02, 0x03, 0xE8};
+        plain_send_all(fd, close_frame, sizeof(close_frame));
+        return false;
+      }
+      // 其它控制帧（如 Ping）忽略。
+    }
+  }
+
+  // 一条网页推送连接：首帧立即发送当前画布，之后由版本变化唤醒推送。
+  void frame_ws_stream(int fd) {
+    std::uint64_t sent_version = ~0ull;
+    while (!stop_.load()) {
+      std::vector<std::uint8_t> payload;
+      std::uint64_t version = 0;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (public_version_ == sent_version) {
+          frame_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] {
+            return stop_.load() || !error_.empty() ||
+                   public_version_ != sent_version;
+          });
+        }
+        if (stop_.load() || !error_.empty())
+          break;
+        if (public_version_ == sent_version) {
+          lock.unlock();
+          if (!ws_peer_alive(fd))
+            break;
+          continue;
+        }
+        const std::uint32_t w = config_.width;
+        const std::uint32_t h = config_.height;
+        const std::size_t pixels = static_cast<std::size_t>(w) * h;
+        if (w == 0 || h == 0 || canvas_.size() < pixels)
+          continue;
+        version = public_version_;
+        payload.resize(16 + pixels * 4);
+        put32(payload, 0, w);
+        put32(payload, 4, h);
+        for (int i = 0; i < 8; ++i)
+          payload[8 + static_cast<std::size_t>(i)] =
+              static_cast<std::uint8_t>((version >> (8 * i)) & 0xFF);
+        for (std::size_t i = 0; i < pixels; ++i) {
+          const std::uint32_t color = canvas_[i];
+          std::uint8_t* dst = payload.data() + 16 + i * 4;
+          dst[0] = static_cast<std::uint8_t>((color >> 16) & 0xFF); // R
+          dst[1] = static_cast<std::uint8_t>((color >> 8) & 0xFF);  // G
+          dst[2] = static_cast<std::uint8_t>(color & 0xFF);         // B
+          dst[3] = 0xFF;                                            // A
+        }
+      }
+      if (!ws_peer_alive(fd) ||
+          !send_ws_binary(fd, payload.data(), payload.size()))
+        break;
+      sent_version = version;
+    }
+  }
+
+  void start_frame_ws(int fd) {
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::lock_guard<std::mutex> lock(frame_ws_mu_);
+    for (auto it = frame_ws_workers_.begin(); it != frame_ws_workers_.end();) {
+      if (it->done->load()) {
+        if (it->thread.joinable())
+          it->thread.join();
+        it = frame_ws_workers_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    frame_ws_workers_.push_back(FrameWsWorker{
+        std::thread([this, fd, done] {
+          frame_ws_stream(fd);
+          ::close(fd);
+          done->store(true);
+        }),
+        done});
+  }
+
+  void join_frame_ws_workers() {
+    std::vector<FrameWsWorker> workers;
+    {
+      std::lock_guard<std::mutex> lock(frame_ws_mu_);
+      workers.swap(frame_ws_workers_);
+    }
+    for (FrameWsWorker& worker : workers)
+      if (worker.thread.joinable())
+        worker.thread.join();
+  }
+
+  bool handle_frame_client(int fd) {
     std::string request;
     char buf[2048];
     while (request.size() < 16384 &&
            request.find("\r\n\r\n") == std::string::npos) {
       const ssize_t got = ::recv(fd, buf, sizeof(buf), 0);
       if (got <= 0)
-        return;
+        return false;
       request.append(buf, static_cast<std::size_t>(got));
     }
     const std::size_t line_end = request.find("\r\n");
     if (line_end == std::string::npos) {
       send_http_text(fd, "400 Bad Request", "bad request\n");
-      return;
+      return false;
     }
     std::istringstream line_stream(request.substr(0, line_end));
     std::string method, target, http_version;
     if (!(line_stream >> method >> target >> http_version)) {
       send_http_text(fd, "400 Bad Request", "bad request\n");
-      return;
+      return false;
     }
     if (method != "GET") {
       send_http_text(fd, "405 Method Not Allowed", "only GET is supported\n");
-      return;
+      return false;
     }
     const std::size_t question = target.find('?');
     const std::string path = target.substr(0, question);
     const std::string query =
         question == std::string::npos ? std::string() : target.substr(question + 1);
 
+    if (path == "/frame.ws") {
+      const std::string key = header_value(request, "sec-websocket-key");
+      if (key.empty()) {
+        send_http_text(fd, "426 Upgrade Required",
+                       "websocket upgrade required\n");
+        return false;
+      }
+      unsigned char digest[EVP_MAX_MD_SIZE];
+      unsigned int digest_len = 0;
+      const std::string source =
+          key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+      EVP_Digest(source.data(), source.size(), digest, &digest_len,
+                 EVP_sha1(), nullptr);
+      std::string accept(4 * ((digest_len + 2) / 3), '\0');
+      const int accept_len = EVP_EncodeBlock(
+          reinterpret_cast<unsigned char*>(accept.data()), digest,
+          digest_len);
+      accept.resize(static_cast<std::size_t>(accept_len));
+      const std::string response =
+          "HTTP/1.1 101 Switching Protocols\r\n"
+          "Upgrade: websocket\r\n"
+          "Connection: Upgrade\r\n"
+          "Sec-WebSocket-Accept: " +
+          accept + "\r\n\r\n";
+      if (!plain_send_all(fd, response.data(), response.size()))
+        return false;
+      start_frame_ws(fd);
+      return true; // fd 交给推送线程，由它负责关闭
+    }
     if (path == "/" || path == "/index.html") {
       const std::string html = frame_html();
       const auto body = std::span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(html.data()), html.size());
       send_http_response(fd, "200 OK", "text/html; charset=utf-8", body, 0);
-      return;
+      return false;
     }
     if (path == "/frame.bmp") {
       std::uint64_t version = 0;
       const std::vector<std::uint8_t> bmp = frame_bmp(query_scale(query), version);
       if (bmp.empty()) {
         send_http_text(fd, "413 Payload Too Large", "frame too large\n");
-        return;
+        return false;
       }
       send_http_response(fd, "200 OK", "image/bmp", bmp, version);
-      return;
+      return false;
+    }
+    if (path == "/frame.raw") {
+      std::uint64_t want = 0;
+      std::uint64_t current = 0;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        current = public_version_;
+      }
+      if (query_u64(query, "v", want) && want == current) {
+        send_http_response(fd, "304 Not Modified", std::string(), {}, current);
+        return false;
+      }
+      std::uint32_t w = 0;
+      std::uint32_t h = 0;
+      std::uint64_t version = 0;
+      const std::vector<std::uint8_t> raw = frame_raw(w, h, version);
+      if (raw.empty()) {
+        send_http_text(fd, "503 Service Unavailable", "frame unavailable\n");
+        return false;
+      }
+      const std::string extra = "X-Board-Width: " + std::to_string(w) +
+                                "\r\nX-Board-Height: " +
+                                std::to_string(h) + "\r\n";
+      send_http_response(fd, "200 OK", "application/octet-stream", raw, version,
+                         extra);
+      return false;
     }
     if (path == "/favicon.ico") {
       send_http_text(fd, "204 No Content", "");
-      return;
+      return false;
     }
     send_http_text(fd, "404 Not Found", "not found\n");
+    return false;
   }
 
   void run_frame_server() {
@@ -1227,9 +1624,11 @@ class FakeServer {
           break;
         continue;
       }
+      bool keep_open = false;
       if (set_timeout(fd, 2, 0))
-        handle_frame_client(fd);
-      ::close(fd);
+        keep_open = handle_frame_client(fd);
+      if (!keep_open)
+        ::close(fd);
     }
   }
 
@@ -1264,6 +1663,7 @@ class FakeServer {
       }
       return false;
     }
+    return true;
   }
 
   bool ssl_send_http(SSL* ssl, const std::string& status,
@@ -1357,18 +1757,28 @@ class FakeServer {
     return true;
   }
 
-  // 返回 1=收到 Binary，0=暂无完整帧/停止，-1=错误，2=Close。
+  // 返回 1=收到 Binary，0=暂无完整帧/停止/有公共更新待推，-1=错误，2=Close。
+  // wake_fd >= 0 时同时等待公共流唤醒管道：一有版本变化就立刻返回 0，
+  // 让调用方马上推送 PUBLIC，而不是等 50ms 轮询超时。
   int read_frame(SSL* ssl, ConnState& state,
-                 std::vector<std::uint8_t>& message) {
+                 std::vector<std::uint8_t>& message, int wake_fd = -1) {
     if (state.pre_pos >= state.pre.size()) {
       const int fd = SSL_get_fd(ssl);
       if (SSL_pending(ssl) <= 0) {
-        pollfd pfd{fd, POLLIN, 0};
-        const int ready = ::poll(&pfd, 1, 50);
+        pollfd pfds[2] = {{fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+        const nfds_t count = wake_fd >= 0 ? 2 : 1;
+        int ready = 0;
+        do {
+          ready = ::poll(pfds, count, 50);
+        } while (ready < 0 && errno == EINTR && !stop_.load());
         if (ready < 0)
           return -1;
         if (ready == 0)
           return 0;
+        if (wake_fd >= 0 && pfds[1].revents != 0) {
+          drain_public_wake();
+          return 0;
+        }
       }
     }
 
@@ -1506,7 +1916,8 @@ class FakeServer {
   bool serve_public(SSL* ssl, ConnState& state, std::uint64_t& cursor) {
     while (!stop_.load()) {
       std::vector<std::uint8_t> wire;
-      const int status = read_frame(ssl, state, wire);
+      const int status =
+          read_frame(ssl, state, wire, public_wake_[0]);
       if (status == 2)
         return true;
       if (status < 0) {
@@ -1531,6 +1942,18 @@ class FakeServer {
   }
 
   bool serve_work(SSL* ssl, ConnState& state) {
+    if (config_.work_close_code != 0) {
+      send_close(ssl, config_.work_close_code);
+      // 等客户端读走 close 并回 close（或短暂超时），别立刻关连接把关闭码
+      // 变成纯 TLS 断开；真实服务端也会等 close 握手。
+      for (int i = 0; i < 40 && !stop_.load(); ++i) {
+        std::vector<std::uint8_t> wire;
+        const int status = read_frame(ssl, state, wire);
+        if (status == 2 || status < 0)
+          break;
+      }
+      return false;
+    }
     while (!stop_.load()) {
       std::vector<std::uint8_t> wire;
       const int status = read_frame(ssl, state, wire);
@@ -1846,9 +2269,19 @@ class FakeServer {
   std::uint16_t port_ = 0;
   SSL_CTX* context_ = nullptr;
   std::thread thread_;
+  struct FrameWsWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+
+  std::condition_variable frame_cv_; // 画布版本变化时唤醒网页推送线程
+  std::mutex frame_ws_mu_;
+  std::vector<FrameWsWorker> frame_ws_workers_;
+
   int frame_listen_fd_ = -1;
   std::uint16_t frame_port_ = 0;
   std::thread frame_thread_;
+  int public_wake_[2] = {-1, -1};
 
   struct ClientWorker {
     std::thread thread;

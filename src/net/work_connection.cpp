@@ -64,6 +64,8 @@ void WorkConnection::flush() {
       continue;
 
     const SlotView view = painter->view();
+    if (view.retired)
+      continue;
     if (view.want_bind && bind_pending_.count(painter->id()) == 0)
       binds.push_back(Bind{painter->id(), painter->token()});
 
@@ -160,17 +162,43 @@ void WorkConnection::handle_tick(TickEvent& event) {
     pend_.pop_front();
 
     IPainter* painter = find(rec.slot);
+    // 失效 token：废弃槽位，并把尚未发送的 outbox 以 BadToken 结果交回
+    // 调度器释放认领（已经发出的在途 op 仍会各自收到结果）。
+    auto retire_bad_token = [&]() {
+      if (!painter)
+        return;
+      if (painter->view().retired)
+        return;
+      std::vector<PaintOp> leftover = painter->take_outbox();
+      painter->on_bad_token();
+      for (const PaintOp& op : leftover) {
+        TickResult released;
+        released.op = op;
+        released.status = PaintStatus::BadToken;
+        paint_results.push_back(std::move(released));
+      }
+    };
+
     if (rec.bind) {
       bind_pending_.erase(rec.slot);
       if (result.status != PaintStatus::Ok)
         ++bind_fail_count_;
-      if (painter)
-        painter->on_bind_result(result.status == PaintStatus::Ok);
+      if (result.status == PaintStatus::BadToken) {
+        retire_bad_token();
+      } else if (painter) {
+        if (result.status == PaintStatus::SlotInvalid)
+          painter->request_bind();
+        else
+          painter->on_bind_result(result.status == PaintStatus::Ok);
+      }
       continue;
     }
 
-    if (painter)
+    if (result.status == PaintStatus::BadToken) {
+      retire_bad_token();
+    } else if (painter) {
       painter->on_paint_result(rec.op, result.status, result.value, now);
+    }
     if (result.status == PaintStatus::Ok)
       ++status_.ok[group_index(rec.op.group)];
 
