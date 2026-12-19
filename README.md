@@ -206,7 +206,7 @@ make test-fake-server
 
 ```bash
 make scheduler-eval          # 生成根目录 ./scheduler-eval
-./scheduler-eval             # 默认：5 个调度器 × fill/attack/burst 三场景
+./scheduler-eval             # 默认：7 个调度器 × fill/attack/burst 三场景
 ./scheduler-eval --scheduler newsch1122 --scenarios attack
 ./scheduler-eval --help
 ```
@@ -216,12 +216,14 @@ make scheduler-eval          # 生成根目录 ./scheduler-eval
 | 名称 | 来源 / 定位 | 移植的调度主干 | 未移植 / 不适用 |
 | --- | --- | --- | --- |
 | `ref-py` | `concertb/lgs-paintboard-2027-py` | 单池（所有槽位不分角色）；蛇形首遍连续切片；铺满后切声呐密铺巡检；`suspects` 96 格内最近优先修复、附近可疑点未冷却则原地等；否则巡逻自己的中心 | 乐观冷却（发送即推进 ready）、往返蛇形、公共流观察连接、guard↔paint 大面积回退（32×24 默认目标不触发） |
-| `ref-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan` | Hilbert 序切片；单池；空闲后全局最近修复（对应其层内 `base+distance` 拍卖）；否则巡逻声呐中心（侦察） | 分层目标/视觉权重瓦片/前后景交接/邻域协防/选址搬迁/尺寸自适应/运行期 Policy（单层合成目标无对应物） |
+| `ref-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan`（仅主干） | Hilbert 序切片；单池；空闲后全局最近修复（对应其层内 `base+distance` 拍卖）；否则巡逻声呐中心（侦察） | 分层目标/视觉权重瓦片/前后景交接/邻域协防/选址搬迁/尺寸自适应/运行期 Policy（单层合成目标无对应物） |
+| `full-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan`（完整 Engine 层） | 双层目标（前景 Hilbert + 背景距离环/block 轮转）、六线工作区 + 邻区级联协防、瓦片权重与 VisualScore、damaged 阈值、Belief/attempted/duty、0.9→1 渐变前后景交接（保留 ≥10%）、受损瓦片权重降序 + `c0+k·d` 拍卖、scout 巡逻；低槽位分支原样保留（n≥50 才触发） | 原 fg/bg 来自 logo 轮廓，这里以 known 众数色作背景；离线无公共流，空闲 token 用声呐密铺中心巡逻替代观测；caption 带 / `place.go` 选址搬迁 / `sizing.go` 尺寸自适应属 Bot 层未移植 |
+| `chaos-guard`（`chaosGuard`） | 本仓库新增（候选/维护策略） | 单池、不预分区；初始/恢复模式所有槽位找最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 suspect 优先 + 声呐密铺中心巡逻）；按新鲜声呐快照估算合法像素率，<60% 回全铺满、>65% 回守卫（默认新鲜窗口 30s） | 未接入生产 `Engine`/CLI；默认三场景合法率始终 >60%，恢复分支不触发；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调阈值与新鲜窗口 |
 | `naive` | 行序轮询基线（RoundRobin 语义） | 行序全局队列按 `p + k·S` 分给槽位，正确冷却检查 | 无修复、无声呐、无蛇形；用于代表最朴素脚本与仓库里的 `RoundRobinScheduler` 脚手架水平 |
 | 未测：`zhwapp/ZH-LSPaintboard` | 2024 年旧 HTTP API | — | 逐像素 `POST` + `sleep(30)`，与 2027 协议不可比 |
 | 未测：`Kaumkly/LGS-2027-MzNo1` | TS，2026 旧线格式 | — | 调度主链路（Todo Phase 2–6）未实现 |
 
-> 说明：`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，用于策略对比；它们是近似移植（见上表"未移植"），不是原项目代码。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / naive`。
+> 说明：`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，`full-go` 则是 `zzwdsj` `internal/pb/sched.go` 完整调度层的逐条移植（仅用于测评）；均为近似移植（见上表"未移植"），不是原项目代码。`chaos-guard` 是本仓库新增的阈值恢复策略（非参考仓库移植）。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / naive`。
 
 三个场景（都先完成绑定，再进入阶段 1 铺满目标）：
 
@@ -248,15 +250,17 @@ python3 tools/scheduler_report.py /tmp/eval_default.csv --html scheduler_report.
 python3 tools/scheduler_report.py run_seed*.csv --html scheduler_report.html
 ```
 
-评分规则：每个评分组内做方向归一化（cost = `best/x`，gain = `x/best`，百分比型 = `1−x/100` 或 `x/100`，恢复率为绝对 0–1），再按维度权重求**加权几何平均**（×100，对短板敏感）。通用维度 = 吞吐 `ok_per_s`(1.0)、冷却效率(0.6)、空转效率(0.6)、局部性 `avg_hop`(0.6)；`fill` = 铺满耗时(1.2)、p90(0.5)；`attack` = 战损恢复率(1.3)、修复均值(0.8)、p95(0.8)、修复槽产出(0.6)、声呐覆盖(0.4)；`burst` = 爆发恢复率(1.4)、恢复均值(0.8)、最大(0.6)、未恢复次数(1.0)。修复延迟类维度会乘覆盖因子（`min(1, repair_n/corruptions)` 或 `burst_n/(burst_n+unrecovered)`），避免“修得少 → 样本少 → 均值低 → 反超”的幸存者偏差；权重可在脚本顶部 `COMMON_DIMS`/`SCENARIO_DIMS` 调整。跨组（槽位数 / 场景 / scale 不同）总分不可直接比较，槽位分配扫描请看多配置热力总览与关键原始指标。
+评分规则（归一化 v2，反对数稳健 Z）：每个评分组内，对 cost/gain 指标先取方向化对数（cost: `y = −ln x`，gain: `y = ln x`），以组内 `median(y)` 为中心、`max(1.4826·MAD, IQR/1.349, 0.15)` 为尺度，截断 `z` 到 ±2.5 后经 `score = sigmoid(z)` 映射到 0–1；百分比/比例/次数型保留绝对映射（`1−x/100`、`x/100`、0–1 或 `1/(1+x)`），所有候选同值时记 1、缺失记 0。这样倍率差异对称、对单点离群值不敏感，且 ms / hop / ops/s 等不同量纲可在同一尺度合并。随后按维度权重求**加权几何平均**（×100，对短板敏感）。通用维度 = 吞吐 `ok_per_s`(1.0)、冷却效率(0.6)、空转效率(0.6)、局部性 `avg_hop`(0.6)；`fill` = 铺满耗时(1.2)、p90(0.5)；`attack` 采用维护导向权重 = 战损恢复率(3.0)、修复均值(1.5)、p95(1.5)、修复槽产出(0.4)、声呐覆盖(0.3)，同时把通用维度降权为吞吐 0.4 / 冷却 0.1 / 空转 0.3 / 局部性 0.2；`burst` = 爆发恢复率(1.4)、恢复均值(0.8)、最大(0.6)、未恢复次数(1.0)。综合指数场景权重 = 首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%。修复延迟类维度会乘覆盖因子（`min(1, repair_n/corruptions)` 或 `burst_n/(burst_n+unrecovered)`），避免“修得少 → 样本少 → 均值低 → 反超”的幸存者偏差；权重与参数（`LOG_FLOOR` / `Z_CLIP` / `LOGIT_K`）在 `tools/scheduler_report.py` 顶部可调。跨组（槽位数 / 场景 / scale 不同）总分不可直接比较，槽位分配扫描请看多配置热力总览与关键原始指标。
 
 **排行榜（Artificial Analysis 风格，单页）**：把多个 seed 的 CSV 一起传入，生成单一榜单页：
 
 ```bash
-python3 tools/scheduler_leaderboard.py run_seed*.csv --html scheduler_leaderboard.html
+# 仓库已固化 3 个 seed 的评测数据与排行榜快照；重生成：
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/seed_*.csv \
+    --html scheduler_leaderboard.html --width 32 --height 24
 ```
 
-输出：**综合指数**（场景加权：首遍铺满 30% + 持续抗扰 45% + 突发恢复 25%，0–100）、3 seed 的 95% CI、排名卡（分场景得分条）、排行榜表（首遍耗时 / 抗扰与突发得分 / 吞吐 / 局部性 / 修复 p95）、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。
+输出：**综合指数**（维护导向场景加权：首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%，0–100；attack 内维度权重向修复结果倾斜）、3 seed 的 95% CI、排名卡（分场景得分条）、排行榜表（首遍耗时 / 抗扰与突发得分 / 吞吐 / 局部性 / 修复 p95）、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。当前榜单见根目录 `scheduler_leaderboard.html`，对应 2026-12-19 的 7 调度器 × 3 seeds 数据（`docs/scheduler-eval/seed_*.csv`）。
 
 后续加竞争者时有一条硬约束：**竞争者的写入只能修改服务端画布，不能作为 `TICK` 结果返回给客户端**。`TICK.results` 与客户端发送的 BATCH 记录严格一一对应（先 bind 后 paint，没有请求 id）；把外部写入插进结果队列会让客户端按 `pend_` 顺序错配，把别人的状态当成自己的绑定/绘画结果。竞争者造成的覆盖，只能像真实服务器一样通过后续声纳（以及延迟的公共画面）被客户端观察到。
 
@@ -293,6 +297,9 @@ ikapb_protocol.md    2027 协议逐字节偏移表
 ikapb_impl_guide.md  客户端实现手册
 websock_guide.md     websock.hpp 使用与重连模板
 AGENTS.md            开发约定、踩坑记录与接手清单
+tools/               测评评分/排行榜生成脚本（scheduler_report.py / scheduler_leaderboard.py）
+docs/scheduler-eval/ 固化评测原始数据（3 seeds CSV，scheduler_leaderboard.html 的输入）
+scheduler_leaderboard.html  已固化的调度器排行榜快照
 testfiles/           探针、离线解码器、自检程序
 .deps/               stb_image.h 与 zstd 头文件
 target_*.png         示例目标图

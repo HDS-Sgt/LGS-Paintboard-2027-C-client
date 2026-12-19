@@ -16,18 +16,24 @@
 
 评分模型（0~1，最后乘 100）：
   每个 (scenario, paint_slots, repair_slots, sonar_slots, scale) 为一评分组，
-  组内各调度器按维度归一化，再加权几何平均（对短板敏感）：
+  组内各调度器按维度归一化，再加权几何平均（对短板敏感）。
 
-    cost   越小越好: score = best / x        (x=0 时取 1)
-    gain   越大越好: score = x / best
-    *_pct  0~100% 指标: invert_pct = 1 - x/100；gain_pct = x/100
+  反对数稳健 Z（v2，默认）：
+    * cost/gain 等比例尺度指标先取对数：cost 用 y=-ln(x)，gain 用 y=ln(x)，
+      使「快 2 倍 / 慢 2 倍」对称，压缩长尾；
+    * 以组内中位数 median(y) 为中心、MAD/IQR 为尺度（下限 LOG_FLOOR），
+      得 z=(y-median)/scale 并截断到 ±Z_CLIP，score = sigmoid(LOGIT_K*z)；
+      单点异常/极端离群值不再主导整组分数，且全维度量纲一致；
+    * 所有候选同值（退化）时统一记 1.0；缺失值记 0.0；
+    * 百分比/比例/次数类指标（invert_pct/gain_pct/frac/abs_inv）本身已有
+      绝对 0~1 语义，保持绝对映射，不再做组内相对归一化。
 
   通用维度：throughput(ok/s), cool_eff(冷却), noop_eff(空转), locality(平均跳距)
   fill  专属：fill_speed, fill_t90
-  attack专属：repair_mean, repair_p95, residue(dirty_end), coverage(声呐覆盖%)
+  attack专属：repair_mean, repair_p95, repair_out, coverage(声呐覆盖%)
   burst 专属：burst_mean, burst_max, unrecovered
 
-权重在脚本末尾 DIMS / SCENARIO_DIMS 中，可按自己的目标调整。
+权重在脚本顶部 COMMON_DIMS / SCENARIO_DIMS 中，可按自己的目标调整。
 """
 
 import argparse
@@ -44,8 +50,9 @@ from datetime import datetime
 # ---------------------------------------------------------------------------
 COMMON_DIMS = [
     # (key, label, kind, weight, unit, getter, cover)
-    # kind: cost(组内 best/x) / gain(组内 x/best) / invert_pct(1-x/100)
-    #       / gain_pct(x/100) / frac(绝对 0..1) / abs_inv(1/(1+x))
+    # kind: cost(越小越好) / gain(越大越好) —— 两者走反对数稳健 Z 归一化
+    #       invert_pct(1-x/100) / gain_pct(x/100) / frac(绝对 0..1)
+    #       / abs_inv(1/(1+x)) —— 保留绝对语义
     # cover: 可选覆盖因子 0..1，乘在归一化得分上（防止“修得少反而均值低”）
     ("throughput", "吞吐 ok/s", "gain", 1.0, "ops/s",
      lambda r: r.get("ok_per_s"), None),
@@ -112,6 +119,23 @@ SCENARIO_DIMS = {
     ],
 }
 
+# 维护导向（attack）维度权重覆盖：主要抓战损恢复率、修复延迟与产出，
+# 弱化吞吐/局部性/空转等偏首遍效率的通用指标（其余维度沿用原权重）。
+SCENARIO_WEIGHT_OVERRIDES = {
+    "attack": {
+        "throughput": 0.4,
+        "cool_eff": 0.1,
+        "noop_eff": 0.3,
+        "locality": 0.2,
+        "resolved": 3.0,
+        "repair_mean": 1.5,
+        "repair_p95": 1.5,
+        "repair_out": 0.4,
+        "coverage": 0.3,
+    },
+}
+
+
 # 每个场景的“关键原始指标”明细表列： (字段, 标签, 格式)
 KEY_FIELDS = {
     "fill": [
@@ -161,6 +185,8 @@ PALETTE = {
     "naive": "#64748b",
     "singlepool": "#7c3aed",
     "ref-go": "#0d9488",
+    "full-go": "#ea580c",
+    "chaos-guard": "#be123c",
     "ref-py": "#7c3aed",
 }
 FALLBACK_COLORS = ["#7c3aed", "#db2777", "#0891b2", "#65a30d", "#ea580c"]
@@ -254,7 +280,47 @@ def aggregate(rows):
 # ---------------------------------------------------------------------------
 # 评分
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 归一化 v2：反对数稳健 Z（Robust Log-Z）
+#   cost/gain 指标先取对数（cost 取 -ln，gain 取 ln），再以中位数为中心、
+#   MAD/IQR 为尺度做稳健标准化，截断后经 sigmoid 映射到 0..1。
+#   相比旧版 best/x / x/best：
+#     1) 对数空间让倍率差异对称、对长尾不敏感；
+#     2) 中心/尺度用 median/MAD+IQR，不取决于是否恰好有离群最优/最差；
+#     3) 截断 + sigmoid 有界平滑，既防单点拉爆，也保留单调区分度；
+#     4) 百分比/比例/次数类指标保留绝对映射，避免量纲混用。
+# ---------------------------------------------------------------------------
+LOG_FLOOR = 0.15      # 对数尺度下限（≈ 16% 相对差异 ≈ 1σ）
+Z_CLIP = 2.5          # 稳健 Z 截断
+LOGIT_K = 1.0         # sigmoid 斜率
+
+
+def _sigmoid(z):
+    if z >= 0:
+        e = math.exp(-z)
+        return 1.0 / (1.0 + e)
+    e = math.exp(z)
+    return e / (1.0 + e)
+
+
+def _quantile(sorted_vals, q):
+    """线性插值分位数（对样本量小也稳定）。"""
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return sorted_vals[0]
+    pos = (n - 1) * q
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
 def normalize(values, kind):
+    """把一组原始指标值映射到 0..1（越高越好）；None 记 0。"""
     valid = [v for v in values if v is not None]
     if kind == "invert_pct":
         return [
@@ -268,11 +334,6 @@ def normalize(values, kind):
             if v is not None else 0.0
             for v in values
         ]
-    if kind == "gain":
-        best = max(valid) if valid else 0.0
-        if best <= 0:
-            return [0.0] * len(values)
-        return [v / best if v is not None else 0.0 for v in values]
     if kind == "frac":
         return [
             max(0.0, min(1.0, v)) if v is not None else 0.0
@@ -283,24 +344,65 @@ def normalize(values, kind):
             1.0 / (1.0 + v) if v is not None and v >= 0 else 0.0
             for v in values
         ]
-    if kind == "cost":
-        best = min(valid) if valid else 0.0
-        out = []
-        for v in values:
-            if v is None:
-                out.append(0.0)
-            elif best <= 0:
-                out.append(1.0 if v <= 0 else 0.0)
-            elif v <= 0:
-                out.append(1.0)
-            else:
-                out.append(best / v)
-        return out
-    raise ValueError("unknown metric kind: " + kind)
+    if kind not in ("cost", "gain"):
+        raise ValueError("unknown metric kind: " + kind)
 
+    if not valid:
+        return [0.0] * len(values)
+
+    # 方向化对数「好度」：越大越好
+    def goodness(v):
+        if kind == "cost":
+            return -math.log(max(v, 1e-9)) if v > 0 else float("inf")
+        return math.log(max(v, 1e-9)) if v > 0 else float("-inf")
+
+    # 极端边界：cost 的 0/负值恒为最好；gain 的 0 恒为最差
+    finite = [v for v in valid if v > 0]
+    if not finite:
+        # 全是 0/负值：cost 记最好，gain 记最差（无收益）
+        base = 1.0 if kind == "cost" else 0.0
+        return [base if v is not None else 0.0 for v in values]
+
+    ys = [goodness(v) for v in finite]
+    if max(ys) - min(ys) < 1e-12:
+        # 退化并列：所有有效值同等对待
+        return [1.0 if v is not None else 0.0 for v in values]
+
+    med = statistics.median(ys)
+    mad = statistics.median([abs(y - med) for y in ys]) * 1.4826
+    sy = sorted(ys)
+    q25 = _quantile(sy, 0.25)
+    q75 = _quantile(sy, 0.75)
+    iqr_sigma = (q75 - q25) / 1.349
+    scale = max(mad, iqr_sigma, LOG_FLOOR)
+
+    out = []
+    for v in values:
+        if v is None:
+            out.append(0.0)
+            continue
+        if kind == "cost":
+            if v <= 0:
+                out.append(1.0)
+                continue
+        else:
+            if v <= 0:
+                out.append(0.0)
+                continue
+        z = (goodness(v) - med) / scale
+        z = max(-Z_CLIP, min(Z_CLIP, z))
+        out.append(_sigmoid(LOGIT_K * z))
+    return out
 
 def dims_for(scenario):
-    return COMMON_DIMS + SCENARIO_DIMS.get(scenario, [])
+    overrides = SCENARIO_WEIGHT_OVERRIDES.get(scenario, {})
+    dims = []
+    for name, label, kind, weight, unit, getter, cover in (
+        COMMON_DIMS + SCENARIO_DIMS.get(scenario, [])
+    ):
+        dims.append((name, label, kind, overrides.get(name, weight),
+                     unit, getter, cover))
+    return dims
 
 
 def score_group(group):
@@ -660,7 +762,7 @@ def build_report(rows, groups, scored_groups, sources):
         if bars:
             out.append('<div class="charts">')
             out.append(f'<div class="chart"><div class="chart-title">各维度得分（0–100，'
-                       f'组内相对最优归一化）</div>{bars}'
+                       f'反对数稳健 Z 归一化）</div>{bars}'
                        + ('<div class="dim-note">已跳过不适用维度：'
                           + "、".join(esc(first[n]["label"]) for n in skipped)
                           + "</div>" if skipped else "")
@@ -729,15 +831,18 @@ def build_report(rows, groups, scored_groups, sources):
     out.append('<div class="card"><h2>评分模型</h2><ul class="rules">')
     out.append("<li>每个 <code>(scenario, paint_slots, repair_slots, sonar_slots, scale)</code> "
                "为一个评分组，只做组内归一化与排名；跨组总分不可直接比较。</li>")
-    out.append("<li><b>越小越好</b>（cost）：<code>score = best / x</code>（x=0 取 1）；"
-               "<b>越大越好</b>（gain）：<code>score = x / best</code>；"
-               "百分比型：<code>1 − x/100</code> 或 <code>x/100</code>。</li>")
+    out.append("<li><b>反对数稳健 Z 归一化（v2）</b>：对 cost/gain 指标先取方向化对数 "
+               "<code>y = −ln(x)</code>（cost）或 <code>y = ln(x)</code>（gain）；"
+               "以组内 <code>median(y)</code> 为中心、<code>max(1.4826·MAD, IQR/1.349, 0.15)</code> "
+               "为尺度，得 <code>z</code> 并截断到 ±2.5，再用 "
+               "<code>score = sigmoid(z)</code> 映射到 0–1；所有候选同值时记 1，缺失记 0。"
+               "百分比型仍用绝对 <code>1 − x/100</code> / <code>x/100</code>。</li>")
     out.append("<li>维度：通用 = 吞吐 <code>ok_per_s</code>（权 1.0）、冷却效率（0.6）、"
                "空转效率（0.6）、局部性 <code>avg_hop</code>（0.6）；"
                "fill = 铺满耗时（1.2）、p90（0.5）；"
-               "attack = 战损恢复率 <code>1−dirty_end/corruptions</code>（1.3）、"
-               "修复均值（0.8）、p95（0.8）、修复槽产出 <code>ok_repair</code>（0.6）、"
-               "声呐覆盖（0.4）；"
+               "attack（维护导向）= 战损恢复率 <code>1−dirty_end/corruptions</code>（3.0）、"
+               "修复均值（1.5）、p95（1.5）、修复槽产出 <code>ok_repair</code>（0.4）、"
+               "声呐覆盖（0.3），通用维度降权为吞吐 0.4 / 冷却 0.1 / 空转 0.3 / 局部性 0.2；"
                "burst = 爆发恢复率（1.4）、恢复均值（0.8）、最大（0.6）、"
                "未恢复次数（绝对分 <code>1/(1+x)</code>，1.0）。</li>")
     out.append("<li><b>修复延迟类维度乘覆盖因子</b>（修复均值/p95 × "
@@ -746,7 +851,9 @@ def build_report(rows, groups, scored_groups, sources):
                "避免“修得少→均值低→反超”的幸存者偏差；"
                "恢复率与未恢复次数用绝对分，避免“双方都差却拿满分”。</li>")
     out.append("<li>总分 = 加权<b>几何平均</b>（对短板敏感），再乘 100；"
-               "任一候选缺失某维度（如 repair_n=0）该维度记 0 分。</li>")
+               "任一候选缺失某维度（如 repair_n=0）该维度记 0 分。"
+               "稳健对数归一化让倍率差异对称、抗离群值，且不同量纲（ms、hop、ops/s）"
+               "可在统一尺度上合并。</li>")
     out.append("<li>同一配置重复运行（多 <code>--seed</code>）时取均值，关键指标显示 "
                "均值 ±标准差；<code>runs</code> 列给出样本数。建议同一配置跑 3～5 个 "
                "seed 再比较，避免单次波动误判。</li>")
