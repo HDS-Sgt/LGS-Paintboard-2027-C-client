@@ -84,7 +84,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -I. -I.deps/zstd-dev/usr/include \
 | `new_sch1122_sonar_test.cpp` | 调度层集成：密铺中心 → `sonar_loop` 按块写 affinity → `step` 只派给 owning slot，跨槽位不重复 |
 | `new_sch1122_repair_test.cpp` | 调度层集成：末尾 16 个自由 repair 走 damaged 扫描，其余绑定声纳中心；`claim_repair` 允许重画已 done 像素，绑定槽只接自己中心的 op |
 | `cli_test.cpp` | 新 CLI 的参数解析 |
-| `scheduler_eval.cpp` | 调度器策略测评（`make scheduler-eval` → 根目录 `scheduler-eval`）：真实调度器/客户端栈 + 进程内模拟服务端，另含测评专用对照 `ref-py`（concertb 风格单池动态）/`ref-go`（zzwdsj 主干 Hilbert+拍卖）/`full-go`（zzwdsj 完整 Engine 层移植：双层目标/六线工作区+协防/VisualScore/前后景交接/duty/拍卖）/`chaos-guard`（本仓库阈值恢复：全铺满↔sonar+repair，合法像素 <60% 触发恢复、>65% 回守卫）/`naive`（行序轮询基线），`fill`/`attack`/`burst` 三场景对比 Classic 与 NewSch1122、扫描槽位分配；输出首轮耗时、吞吐、冷却率、空转率、跳距、修复延迟分布、脏像素面积、爆发恢复时间与按槽 OK 分布（`--verbose`） |
+| `scheduler_eval.cpp` | 调度器策略测评（`make scheduler-eval` → 根目录 `scheduler-eval`）：真实调度器/客户端栈 + 进程内模拟服务端，另含测评专用对照 `ref-py`（concertb 风格单池动态）/`ref-go`（zzwdsj 主干 Hilbert+拍卖）/`full-go`（zzwdsj 完整 Engine 层移植：双层目标/六线工作区+协防/VisualScore/前后景交接/duty/拍卖）/`chaos-guard`（本仓库阈值恢复 v1：全铺满↔sonar+repair，合法像素 <60% 触发恢复、>65% 回守卫）/`chaos-guard-p02`（本仓库 P0-2：Belief 单调 tick + OK 乐观写入 + attempted + duty 判丢，阈值合法率含新鲜度）/`naive`（行序轮询基线），`fill`/`attack`/`burst` 三场景对比 Classic 与 NewSch1122、扫描槽位分配；输出首轮耗时、吞吐、冷却率、空转率、跳距、修复延迟分布、脏像素面积、爆发恢复时间与按槽 OK 分布（`--verbose`） |
 | `alternate_scheduler_test.cpp` | `RoundRobinScheduler`：证明 `IScheduler` 可替换，且不改 `PaintQueue`/`IPainter` 接口 |
 | `tick_probe.cpp` / `tick_probe2.cpp` / `tick_probe3.cpp` | 发 BATCH 观察 TICK（3 为最终可用版） |
 | `pub_probe.cpp` | 连 `/ws?public=1` 等 SNAPSHOT/PUBLIC |

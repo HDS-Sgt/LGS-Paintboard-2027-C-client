@@ -316,58 +316,55 @@
 
 ---
 
-## 6. 参考策略同口径实测（2026-12-19，3 seeds 聚合）
+## 6. 参考策略同口径实测（2026-12-20，3 seeds 聚合，v2 数据）
 
-把两个完整 2027 参考实现的调度策略与新增的 `chaos-guard` 阈值恢复策略放进 `scheduler-eval`（同一客户端栈、同一模拟服务端、同 seed、同 32×24 目标与 16/20/4 槽位），与 `newsch1122` / `classic` / 线性轮询基线 `naive` 同场对比。`zhwapp`（2024 旧 HTTP 脚本）与 `Kaumkly`（2026 线格式、调度未实现）不参与。
+把两个完整 2027 参考实现的调度策略与新增的 `chaos-guard`（v1）/`chaos-guard-p02`（P0-2）放进 `scheduler-eval`（同一客户端栈、同一模拟服务端、同 seed、同 32×24 目标与 16/20/4 槽位），与 `newsch1122` / `classic` / 线性轮询基线 `naive` 同场对比。`zhwapp`（2024 旧 HTTP 脚本）与 `Kaumkly`（2026 线格式、调度未实现）不参与。
+
+数据版本：`docs/scheduler-eval/v1/` 保留 2026-12-19 的 7 策略基线（不覆盖）；`docs/scheduler-eval/v2/` 为本次 8 策略快照（新增 `chaos-guard-p02`）。`scheduler_leaderboard.py --history-dir docs/scheduler-eval` 会把每个版本输出为一栏（版本记录）。
 
 移植边界：
 - `ref-py`（concertb）：单池、蛇形切片首遍、密铺声呐巡检、`suspects` 96 格内最近优先修复、附近未冷却则等；未移植乐观冷却、往返蛇形、公共流观察、guard↔paint 大回退。
 - `ref-go`（zzwdsj，仅主干）：单池、Hilbert 序切片、全局最近修复（对应其层内 `base+distance` 拍卖）、巡逻侦察；未移植分层/视觉权重/前后景交接/协防/选址搬迁/尺寸自适应。
-- `full-go`（zzwdsj，完整调度层，2026-12-19 新增）：按 `internal/pb/sched.go` 的 Engine 逐条移植——
-  双层目标（前景 Hilbert，背景按到前景的 8 邻距离成环 + block 轮转）、六线 k-means 工作区 + 邻接图 + `rebuildAid` 级联协防（深度 ≤3、每区 ≤2、预算 n/3）、瓦片权重 `w=n+2×描边` + `damaged = 错误≥3 且 ≥20%` + `VisualScore = 完成比例 − 受损权重占比`、Belief/`attempted`/duty 衰减（2 min 半衰、bad≥5s 且 good<0.5×bad 判丢）、`desiredFGTokens` 在 0.9→1 区间把 token 从前景交接给背景（保留 ≥10%）、受损瓦片权重降序 + `c0+k·d` 拍卖、`scout/chooseRegion/chooseLayer/背景 chunk block` 选择链、`chooseSurvey/readyNearby/readyVisibleForeground/survey loan` 低槽位分支（原条件 n≥50，40 槽下不触发）。
-  固定离线目标上的适配：原 fg/bg 来自 logo 轮廓，这里把 known 众数色当背景、其余作前景（全单色退化单层）；离线模拟服务端没有公共画面流，观测只来自落笔声呐，因此空闲 token 改为“认准最久未观测的声呐密铺中心、等冷却后重绘”，并在 `c0/10` 节流 VisualScore/协防重算；caption 带、`place.go` 选址搬迁、`sizing.go` 尺寸自适应属 Bot 层、依赖可变目标/公共流，未迁移。
-- `chaos-guard`（`chaosGuard`，本仓库新增）：单池、不预分区；初始/恢复模式所有槽位按最近未完成/不合法像素重画，第一遍完成后全部转 sonar+repair（最近 `suspects` 优先，否则声呐密铺中心巡逻）；用带 30s 新鲜窗口的声呐快照估算合法像素率，`<60%` 回全铺满、`>65%` 回守卫（阈值/窗口可由 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 覆盖）。默认三场景合法率始终高于 60%，恢复分支不触发，因此当前轨迹接近 ref-go 的单池守卫形态。
+- `full-go`（zzwdsj，完整调度层）：按 `internal/pb/sched.go` 的 Engine 逐条移植——双层目标（前景 Hilbert，背景按到前景的 8 邻距离成环 + block 轮转）、六线 k-means 工作区 + `rebuildAid` 级联协防（深度 ≤3、每区 ≤2、预算 n/3）、瓦片权重 `w=n+2×描边` + `damaged = 错误≥3 且 ≥20%` + `VisualScore = 完成比例 − 受损权重占比`、Belief/`attempted`/duty 衰减、`desiredFGTokens` 0.9→1 前后景交接、受损瓦片权重降序 + `c0+k·d` 拍卖、scout/survey 分支。固定离线目标适配：以 known 众数色作背景、无公共流时用声呐密铺中心巡逻替代观测、`c0/10` 节流重算；caption/选址/尺寸自适应属 Bot 层未迁移。
+- `chaos-guard`（v1）：单池、不预分区；初始/恢复所有槽位按最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 `suspects` 优先，否则静态声呐密铺中心巡逻）；30s 新鲜窗口估算合法像素率，`<60%` 回全铺满、`>65%` 回守卫。
+- `chaos-guard-p02`（v2，P0-2）：在 v1 上换成 zzwdsj 的 Belief（`color,tick`，只接受 `tick>=belTick`，OK 乐观写入）+ `attempted`（仅 OK）+ duty（2min 半衰、`bad>=5s` 且 `good<0.5*bad` 判丢，`c0` 等效秒缩放）。阈值合法率由 Belief + 新鲜度重建（unknown/过期/错色算不合法）；`lost_count_` 已计算但尚未接入修复优先级。
 - `naive`：行序全局队列按 RoundRobin 语义分槽、正确冷却检查；无修复、无声呐。
 
 综合指数（**维护导向**：fill 10% / attack 65% / burst 25%；**归一化 v2：反对数稳健 Z**；每 seed 独立归一化后取均值，± 为 95% CI）：
 
 | 排名 | 调度器 | 综合 | 首遍铺满 | 持续抗扰 | 突发恢复 |
 |---|---|---:|---:|---:|---:|
-| 1 | ref-py | 63.6 ± 2.4 | 66.6 | 67.7 | 52.0 |
-| 2 | full-go | 61.8 ± 0.7 | 34.9 | 71.9 | 46.3 |
-| 3 | ref-go | 61.7 ± 2.1 | 63.8 | 65.6 | 51.0 |
-| 4 | chaos-guard | 58.6 ± 1.3 | 60.2 | 64.1 | 43.7 |
-| 5 | newsch1122 | 15.1 ± 0.1 | 66.4 | 12.6 | 1.2 |
-| 6 | classic | 7.0 ± 0.3 | 47.0 | 3.1 | 1.2 |
-| 7 | naive | 1.8 ± 0.0 | 15.1 | 0.1 | 1.0 |
+| 1 | ref-py | 61.7 ± 2.2 | 67.1 | 64.5 | 52.4 |
+| 2 | ref-go | 60.8 ± 5.0 | 64.2 | 63.7 | 51.9 |
+| 3 | full-go | 60.8 ± 1.5 | 33.5 | 71.3 | 44.6 |
+| 4 | chaos-guard | 59.9 ± 2.3 | 60.2 | 64.1 | 48.7 |
+| 5 | chaos-guard-p02 | 59.6 ± 2.0 | 60.1 | 64.7 | 46.2 |
+| 6 | newsch1122 | 15.6 ± 0.7 | 66.9 | 13.3 | 1.2 |
+| 7 | classic | 7.1 ± 0.3 | 47.0 | 3.2 | 1.2 |
+| 8 | naive | 1.8 ± 0.0 | 15.1 | 0.1 | 1.0 |
 
-> 归一化 v2 说明：cost/gain 指标取方向化对数（cost `−ln x`、gain `ln x`），以组内中位数为中心、`max(1.4826·MAD, IQR/1.349, 0.15)` 为尺度，截断 ±2.5 后经 `sigmoid` 映射到 0–1（中位水平≈50）；百分比/比例/次数型保留绝对映射。相比旧版 `best/x`，倍率差异对称、不被单点极值主导、量纲统一。
->
-> 维护导向权重：场景 = fill 10% / attack 65% / burst 25%（attack+burst 共 90%）；attack 内维度 = 战损恢复率 3.0、修复均值 1.5、p95 1.5、修复产出 0.4、声呐覆盖 0.3，通用维度降为吞吐 0.4 / 冷却 0.1 / 空转 0.3 / 局部性 0.2。
->
-> `chaos-guard` 原始指标（3 seed 均值）：fill 53.9s / hop 1.31；attack 首遍 22.7s、修复均值 4.2s、p95 15.7s、dirty avg 43.4 / end 56、noop 38.3%；burst 首遍 22.8s、burst 均值 9.7s、未恢复 2/3、noop 66.6%。它位于 ref-go 附近：单池 40 槽使其远强于固定角色 `newsch1122`，但没有 full-go 的瓦片权重/视觉评分/协防，因此在 attack 略逊于 ref 系列。
+> v1 归档基线（7 策略，旧候选集）见 `docs/scheduler-eval/v1/`，当时为 ref-py 63.6 / full-go 61.8 / ref-go 61.7 / chaos-guard 58.6 / newsch1122 15.1 / classic 7.0 / naive 1.8。**组内 median/MAD 随候选集变化，v1 与 v2 的绝对分不能直接当性能变化**，跨版本看原始指标。
 
-关键原始指标（3 seed 均值）：
+### P0-2 评估（chaos-guard v1 vs chaos-guard-p02，同批 v2 3 seeds）
 
-| 指标 | ref-py | ref-go | full-go | newsch1122 | classic | naive |
-|---|---:|---:|---:|---:|---:|---:|
-| 首遍 fill_ms | 51.7s | 53.1s | 65.3s | 51.8s | 60.0s | 124.5s |
-| 首遍 hop | 1.00 | 1.04 | 2.78 | 1.00 | 1.37 | 16.49 |
-| 攻击窗口末端脏像素 | 48 | 52 | 41 | 303 | 405 | 419 |
-| 攻击窗口脏像素均值 | 40.5 | 42.1 | 35.6 | 186.2 | 229.5 | 236.2 |
-| 恢复次数（attack） | 520 | 516 | 534 | 155 | 22 | 0 |
-| 修复均值 / p95（attack） | 4.2s / 15.8s | 4.2s / 16.7s | 3.8s / 8.9s | 17.2s / 39.6s | 10.0s* / 17.8s* | – |
-| 爆发恢复 n / 未恢复 | 2 / 1 | 2 / 1 | 2 / 1 | 0 / 3 | 0 / 3 | 0 / 2.7 |
-| 爆发恢复均值 | 8.6s | 7.5s | 7.8s | – | – | – |
-| 空转占比（attack） | 37.7% | 38.0% | 33.7% | 6.5% | 20.1% | 0% |
-| 空转占比（burst） | 67.0% | 67.0% | 57.6% | 12.7% | 21.7% | 0% |
+| 指标 | chaos-guard (v1) | chaos-guard-p02 |
+|---|---:|---:|
+| fill 铺满 / t50 / t90 | 53.9s / 25.3s / 47.9s | 53.9s / 25.3s / 47.9s |
+| fill hop / 吞吐 / 空转 | 1.31 / 14.2 ops/s / 0% | 1.31 / 14.2 ops/s / 0% |
+| attack 首遍 | 22.8s | 22.8s |
+| attack 修复均值 / p95 / n | 4.2s / 16.4s / 514 | 4.3s / 16.9s / 524 |
+| attack 末端脏像素 / 均值 | 52 / 42.4 | 45 / 41.8 |
+| attack 空转 / hop | 38.1% / 3.99 | 37.1% / 4.02 |
+| burst 修复 p95 / 恢复均值 / 未恢复 | 7.5s / 8.9s / 1 | 7.0s / 10.1s / 1 |
+| 综合指数 | 59.9 ± 2.3 | 59.6 ± 2.0 |
 
-\* classic 的修复均值/p95 仅基于 22 次恢复（幸存者偏差，评分已乘覆盖因子）。
+- **结论：默认三场景综合分中性**（差距在 CI 内），首遍完全一致；末端脏像素略好（52→45）、空转略低，但 p95/burst 均值略差。P0-2 不是提分点，而是把状态语义改成闭环：接受单调 tick 观测、OK 乐观确认、`attempted` 只记成功落笔、按 duty 判 sustained lost，为后续瓦片权重/巡检配额/修复优先级提供依据。
+- **阈值必须保留新鲜度**：实现期间先试了纯 Belief 合法率（不判过期），在 `--corrupt-rate 90` 下已覆盖但未被再次观测的像素仍被当成正确，合法率虚高、60% 恢复阈值永远不触发。最终版本将 `legal_ratio_` 定义为 **Belief 正确且 `belTick` 在 30s 新鲜窗口内**，即保留新鲜度；`unknown/过期/错色` 均不合法。高覆盖压力下（cr90，3 seeds）v1/p02 均正常触发恢复分支，吞吐 33.4→33.8、末端脏像素 478→472、p95 28.4→30.7s，基本同档。
+- `CHAOS_DEBUG=1` 单 seed（cr90）切换日志：v1 `enter guard legal=100% → RECOVER legal=59.9% → GUARD legal=65.1%`；p02 同样触发并额外输出 `lost=8/20`。
+- 复现：`./scheduler-eval --scheduler chaos-guard-p02 --scenarios attack --corrupt-rate 90 --attack-ms 60000 --seed 20261217`；全量数据在 `docs/scheduler-eval/v2/`。
 
 结论与注意：
-1. **差距首先来自“单池动态 + 全槽位参与”而不是路径**：两个参考策略把 16+20+4 共 40 个槽位都用于首遍与守卫，attack 场景首遍 20.9–21.2s（我方 51.8s），之后所有槽位可同时修复，末端脏像素从 303 降到 41–52，爆发恢复从 0/3 变为 2/3。我们固定 16 paint / 20 repair / 4 sonar 的分组与 `kFreeRepairSlots=16` 是主要瓶颈。
-2. **full-go 把 zzwdsj 的完整 Engine 搬进来后，修复质量最好、首遍变慢**：attack 修复 p95 8.9s（最低）、脏像素均值 35.6（最低）、末端 41 接近 ref 系列，burst 恢复均值 7.8s 与 ref 持平；但 fill 65.3s（ref 51.7s），原因是 zzwdsj 的前景→背景交接要到 `VisualScore>0.9` 才逐渐放出 bg token（首遍后 10% 出现长尾），且两层/工作区切换、0.1s 节流的协防重算存在；在 32×24 合成目标上这个两阶段策略的首遍代价高于单池扁平刷。
-3. **full-go 证明的 zzwdsj 特性与测评局限**：VisualScore/瓦片阈值/协防/拍卖在 attack 与 burst 中带来更低的 p95 与脏像素均值；`lowTokenPool`（n≥50）与 caption/scout 低槽位路径在 40 槽测评中不触发，captions/搬迁/sizing 属 Bot 层未移植；离线没有公共流，声呐巡逻等价替代了线上公共画面观测。要评估 Hilbert/搬迁/视觉权重在更大画布上的收益，需要 >32×24 的目标与 >96 距离（当前板最大曼哈顿距离 54）。
-4. **归一化与权重决定“谁第一”**：v2 把中位水平定在 50 分、所有维度统一到对数稳健尺度；维护导向权重（fill 10% / attack 65% / burst 25%，attack 侧重恢复率与修复延迟）下，full-go 在 attack 以 71.9 领先（ref-py 67.7、ref-go 65.6、chaos-guard 64.1），但受 fill 只有 34.9 拖累，综合降至第 2（61.8）；ref-py 以 63.6 排第 1，但前三名 CI 互相重叠（±2.4 / ±0.7 / ±2.1）。`chaos-guard` 以 58.6 排第 4。注意：把 `chaos-guard` 加入同组后，组内 median/MAD 更新，其他策略的绝对分也随之变化（ref-py 63.1→63.6、full-go 63.8→61.8 等）；跨版本比较必须看原始指标，不能直接比综合分。
-5. **参考策略的代价是空转/侦察成本**：ref-py/ref-go/full-go 在 attack/burst 窗口 noop 占比 33–67%（重涂已正确像素或中心点以换取声呐视野），评分只在权重 0.6 的 noop 维度扣分，故综合分仍显著领先；这说明现有指标把“侦察性重绘”和“无意义重绘”混在一起，后续应按 E16（检测覆盖/巡检周期）与 E06（每正确像素成本）拆开评价。
-6. 单池策略的 `ok_repair` / `ok_sonar` 按槽位原始标签统计（它们用所有槽位做所有事），不代表角色分工。
+1. **差距首先来自“单池动态 + 全槽位参与”而不是路径**：两个参考策略把 16+20+4 共 40 个槽位都用于首遍与守卫，attack 场景首遍 20.9–21.2s（本仓库固定角色 newsch1122 为 51.8s），之后所有槽位可同时修复，末端脏像素 40–50（newsch1122 302）。`chaos-guard` 同样单池，因此远强于 `newsch1122`；但它没有瓦片权重/协防/视觉评分，attack p95 约 16–17s，弱于 full-go 的 9s。
+2. **full-go 证明的 zzwdsj 特性与代价**：full-go 的 attack p95 8.9–9.0s、脏像素均值 37 全场最好，但 fill 65s（首遍前景→背景交接长尾 + 工作区切换）拖累综合；维护场景权重下它 attack 第一、综合与 ref 系列同档。要把 Hilbert/搬迁/尺寸自适应的收益测出来，需要 >32×24 的目标（当前板最大曼哈顿距离 54 < 其 max_jump 96）。
+3. **chaos-guard / P0-2 当前定位**：v1 偏差处 59.9/59.6，位于 ref 系列与 full-go 附近；提升方向按 `reference.md` 是 P1-1 瓦片权重维护优先级、P1-3 全局最旧声呐中心巡检配额、把 `lost_count_` 接入修复排序；P0-1 生产单池（NewSch1122 接入）是实际客户端的最大收益项。
+4. **版本留档规则**：每个版本一个 `docs/scheduler-eval/<version>/` 目录；新增改进开新目录并重跑全部参评策略（同 seeds）。当前 v2 同时保留 `chaos-guard`（v1）和 `chaos-guard-p02`，排行榜「版本记录」一栏展示每版本每人综合分。

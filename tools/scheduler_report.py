@@ -187,6 +187,7 @@ PALETTE = {
     "ref-go": "#0d9488",
     "full-go": "#ea580c",
     "chaos-guard": "#be123c",
+    "chaos-guard-p02": "#f43f5e",
     "ref-py": "#7c3aed",
 }
 FALLBACK_COLORS = ["#7c3aed", "#db2777", "#0891b2", "#65a30d", "#ea580c"]

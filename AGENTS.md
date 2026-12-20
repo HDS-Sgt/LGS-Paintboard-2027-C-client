@@ -109,8 +109,9 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo PUB_APPLY_MATCH
 `scheduler_eval.cpp` 用**真实客户端栈**（`WorkConnection` + `Board` + `TokenPainter` + 调度器），只把传输层换成进程内 `SimServer`（同协议 RULES/TICK/BATCH、按 uid 冷却、声呐菱形、随机覆盖注入）。它不联网、不需要 fake-server 进程，可重复扫描。
 
 ```bash
-./scheduler-eval                                        # 7 个调度器 × fill/attack/burst
+./scheduler-eval                                        # 8 个调度器 × fill/attack/burst
 ./scheduler-eval --scheduler chaos-guard --scenarios attack --corrupt-rate 40
+./scheduler-eval --scheduler chaos-guard-p02 --scenarios attack --corrupt-rate 90
 ./scheduler-eval --scheduler full-go --seed 20261217 --csv /tmp/full.csv
 ./scheduler-eval --help
 ```
@@ -118,7 +119,8 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo PUB_APPLY_MATCH
 调度器列表（`--scheduler all` 全部包含）：
 - 本仓库生产：`classic`、`newsch1122`
 - 测评对照 / 移植：`ref-py`（concertb 主干）、`ref-go`（zzwdsj 主干）、`full-go`（zzwdsj 完整 Engine 层）、`naive`（正确冷却的行序轮询基线）
-- 本仓库新增阈值恢复：`chaos-guard`（别名 `chaosGuard` / `chaosguard`）——单池不预分区，初始/恢复所有槽位重画最近未完成/不合法像素，第一遍后全转 sonar+repair（suspect 优先 + 密铺中心巡逻）；新鲜声呐快照估算合法像素率，`<K_ENTER`（默认 0.60）进恢复、`>K_EXIT`（默认 0.65）回守卫，默认新鲜窗口 30s；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打印切换。
+- 本仓库新增阈值恢复：`chaos-guard`（v1，别名 `chaosGuard` / `chaosguard`）——单池不预分区，初始/恢复所有槽位重画最近未完成/不合法像素，第一遍后全转 sonar+repair（suspect 优先 + 密铺中心巡逻）；30s 新鲜声呐快照估算合法像素率，`<K_ENTER`（默认 0.60）进恢复、`>K_EXIT`（默认 0.65）回守卫；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打印切换。
+- 本仓库 P0-2 状态模型：`chaos-guard-p02`（v2，别名 `chaosGuard-p02` / `chaos-guard-v2`）——Belief(`color,tick`) 只接受 `tick>=belTick` + OK 乐观写入 + `attempted`（仅 OK）+ duty 判丢（2min 半衰、`bad>=5s` 且 `good<0.5*bad`，按 `c0` 等效秒缩放）；阈值合法率必须 **Belief 正确且 `belTick` 新鲜**（纯 Belief 不判过期会在 cr90 下漏触发恢复）。默认三场景综合分与 v1 持平（中性），详细评估见 `docs/scheduler-eval/README.md`。
 
 场景：`fill`（首遍）、`attack`（60s 持续覆盖，默认 10 px/等效 s）、`burst`（每 20s 一次性覆盖 30px）。默认 32×24 合成目标、槽位 16/20/4、`scale=0.05`。
 
@@ -129,17 +131,18 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo PUB_APPLY_MATCH
 - 维度权重在 `tools/scheduler_report.py`：通用吞吐 1.0 / 冷却 0.6 / 空转 0.6 / 局部性 0.6；`fill` 铺满 1.2 + p90 0.5；`attack` 使用 `SCENARIO_WEIGHT_OVERRIDES`：恢复率 3.0、修复均值 1.5、p95 1.5、修复产出 0.4、覆盖 0.3，通用降为吞吐 0.4 / 冷却 0.1 / 空转 0.3 / 局部性 0.2；`burst` 恢复率 1.4 / 均值 0.8 / 最大 0.6 / 未恢复 1.0。
 - 综合指数（`tools/scheduler_leaderboard.py`）：**维护导向** fill 10% + attack 65% + burst 25%；每 seed 独立评分后取均值，95% CI。
 - 组内 median/MAD 随候选集合变化：新增/删除调度器会改变所有人的绝对分（原始指标不变）。跨版本/跨权重比较看原始指标。
-- 新增调度器时：`scheduler_eval.cpp` 注册名字（含 `all` 列表与 usage），`scheduler_report.py` 的 `PALETTE` 和 `scheduler_leaderboard.py` 的 `DISPLAY_NAME`、方法说明同步；重跑 3 seeds，更新 `docs/scheduler-eval/seed_*.csv`、`scheduler_leaderboard.html`、`docs/scheduler-benchmark.md` §6、`README.md`。
+- 新增/改进调度器时：`scheduler_eval.cpp` 注册名字（含 `all` 列表与 usage），`scheduler_report.py` 的 `PALETTE` 和 `scheduler_leaderboard.py` 的 `DISPLAY_NAME`、方法说明同步；重跑 3 seeds，**开新版本目录** `docs/scheduler-eval/<version>/`（不覆盖旧版），更新 `scheduler_leaderboard.html`、`docs/scheduler-benchmark.md` §6、`docs/scheduler-eval/README.md`、`README.md`。
 
 固化数据与复现：
 
 ```bash
-python3 tools/scheduler_report.py docs/scheduler-eval/seed_*.csv --html /tmp/report.html
-python3 tools/scheduler_leaderboard.py docs/scheduler-eval/seed_*.csv \
+python3 tools/scheduler_report.py docs/scheduler-eval/v2/seed_*.csv --html /tmp/report.html
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v2/seed_*.csv \
+  --history-dir docs/scheduler-eval \
   --html scheduler_leaderboard.html --width 32 --height 24
 ```
 
-注意：`scheduler_leaderboard.html` 与 `docs/scheduler-eval/*.csv` 已入库；`./scheduler-eval` 二进制被忽略。当前默认 attack 脏像素远低于 40%，`chaos-guard` 的 60% 阈值在默认三场景中不会触发；要验证阈值分支用高 `--corrupt-rate` 或后续 heavy/wipe 场景。
+注意：`scheduler_leaderboard.html` 与 `docs/scheduler-eval/<version>/*.csv` 已入库；`./scheduler-eval` 二进制被忽略。版本目录：`v1`（2026-12-19 7 策略基线）、`v2`（2026-12-20 8 策略，含 chaos-guard-p02）；每个版本独立保留 CSV，排行榜「版本记录」每版本一栏。当前默认 attack 脏像素远低于 40%，60% 阈值在默认三场景中不触发；验证阈值分支用高 `--corrupt-rate`（如 90）。
 
 ## 5. 协作约定
 

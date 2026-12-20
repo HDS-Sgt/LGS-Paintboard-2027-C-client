@@ -942,6 +942,10 @@ class RefGoScheduler final : public PoolRefScheduler {
 
 // chaos-guard：不依赖 token 初始位置分布的单池阈值恢复策略，按合法像素比例
 // 在「全铺满」和「sonar+repair」两种模式间切换。
+// chaos-guard-p02：在 chaos-guard 上落地 P0-2（zzwdsj Belief + attempted +
+//   duty）：观测只接受 tick>=belTick 的记录；OK 结果乐观写入；duty 按目标/非
+//   目标显示时间做 2min 半衰判定丢失（5s 下限、ratio 0.5）；阈值合法率改由
+//   Belief 重建（未知按不合法），不再依赖 30s 轮询新鲜窗口。
 //   1) 初始/恢复模式（all-paint）：所有槽位都找离自己最近的未确认/不合法像素
 //      重画；不预分配区域，token 位置散乱时也能工作。第一遍完成后进入守卫。
 //   2) 守卫模式（sonar+repair）：所有槽位先修已知错误（suspects），没有错误时
@@ -952,14 +956,15 @@ class RefGoScheduler final : public PoolRefScheduler {
 //      回差防抖) 再回到守卫。默认新鲜窗口 30s 等效时间。
 class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
  public:
-  explicit ChaosGuardScheduler(SchedulerDeps deps)
-      : EvalPoolSchedulerBase(deps) {}
+  explicit ChaosGuardScheduler(SchedulerDeps deps, bool p02 = false)
+      : EvalPoolSchedulerBase(deps), p02_(p02) {}
 
   void prepare() override {
     init_common();
     guard_ = false;
     recover_ = false;
     done_count_ = 0;
+    lost_count_ = 0;
     first_scan_ = true;
     last_snap_sum_ = 0;
     legal_ratio_ = 0.0;
@@ -980,12 +985,37 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
       exit_at_ = std::atof(e);
     else
       exit_at_ = std::max(enter_at_ + 0.05, enter_at_);
+    if (p02_) {
+      const std::size_t n = static_cast<std::size_t>(width_) * height_;
+      bel_color_.assign(n, 0);
+      bel_known_.assign(n, 0);
+      bel_tick_.assign(n, 0);
+      attempted_.assign(n, 0);
+      duty_good_.assign(n, 0.0);
+      duty_bad_.assign(n, 0.0);
+      duty_match_.assign(n, 0);
+      duty_at_.assign(n, 0);
+      last_duty_us_ = 0;
+      last_refreshed_now_ = 0;
+    }
   }
 
   void step(Tick now) override {
     if (!target_.built || pool_.empty())
       return;
-    refresh_snapshot();
+    if (p02_) {
+      // P0-2：Belief 已由 on_tick 的乐观 OK + 单调声呐维护；这里按 0.1s 等效
+      // 节流采样 duty，并重建 suspects/bad/legal_ratio（不用 30s 轮询窗口）。
+      last_refreshed_now_ = now;
+      if (last_duty_us_ == 0 ||
+          now - last_duty_us_ >= std::max<Tick>(1, c0_ / 10)) {
+        last_duty_us_ = now;
+        sample_duty(now);
+      }
+      refresh_belief();
+    } else {
+      refresh_snapshot();
+    }
     if (!guard_ && done_count_ >= target_.known_idx.size())
       enter_guard();
     if (!guard_)
@@ -1003,6 +1033,10 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
   }
 
   void on_tick(const TickEvent& event) override {
+    if (p02_) {
+      on_tick_p02(event);
+      return;
+    }
     if (event.tick > last_event_tick_) last_event_tick_ = event.tick;
     for (const TickResult& r : event.results) {
       const std::uint32_t idx = r.op.idx;
@@ -1045,8 +1079,8 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
                                  pool_.size());
     guard_cursor_.assign(pool_.size(), 0);
     if (std::getenv("CHAOS_DEBUG"))
-      std::fprintf(stderr, "[chaos] enter guard (legal=%.1f%%)\n",
-                   legal_ratio_ * 100.0);
+      std::fprintf(stderr, "[chaos%s] enter guard (legal=%.1f%% lost=%zu)\n",
+                   p02_ ? "-p02" : "", legal_ratio_ * 100.0, lost_count_);
   }
 
   void set_mode(bool rec, Tick now) {
@@ -1054,10 +1088,120 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
       return;
     recover_ = rec;
     if (std::getenv("CHAOS_DEBUG"))
-      std::fprintf(stderr, "[chaos] t=%.1fs -> %s (legal=%.1f%%)\n",
-                   static_cast<double>(now) / 1e6,
+      std::fprintf(stderr, "[chaos%s] t=%.1fs -> %s (legal=%.1f%% lost=%zu)\n",
+                   p02_ ? "-p02" : "", static_cast<double>(now) / 1e6,
                    rec ? "RECOVER(all-paint)" : "GUARD(sonar+repair)",
-                   legal_ratio_ * 100.0);
+                   legal_ratio_ * 100.0, lost_count_);
+  }
+
+  // ---- P0-2（Belief + attempted + duty）----
+  double sec() const {
+    return static_cast<double>(std::max<Tick>(1, c0_));
+  }
+
+  bool needs_belief(std::uint32_t idx) const {
+    return !bel_known_[idx] || bel_color_[idx] != target_.pix[idx];
+  }
+
+  bool px_lost(std::uint32_t idx) const {
+    if (!attempted_[idx] || !needs_belief(idx)) return false;
+    return duty_bad_[idx] >= 5.0 * sec() &&
+           duty_good_[idx] < 0.5 * duty_bad_[idx];
+  }
+
+  void sample_duty(Tick now) {
+    const double halfLife = 120.0 * sec();
+    const double maxStep = 10.0 * sec();
+    for (std::uint32_t idx : target_.known_idx) {
+      if (!attempted_[idx]) continue;
+      const bool cur = !needs_belief(idx);
+      Tick& at = duty_at_[idx];
+      if (at == 0) {
+        at = now;
+        duty_match_[idx] = cur ? 1 : 0;
+        continue;
+      }
+      if (now <= at) continue;
+      double dt = static_cast<double>(now - at);
+      if (dt > maxStep) dt = maxStep;
+      const double f = std::exp2(-dt / halfLife);
+      duty_good_[idx] *= f;
+      duty_bad_[idx] *= f;
+      if (duty_match_[idx])
+        duty_good_[idx] += dt;
+      else
+        duty_bad_[idx] += dt;
+      at = now;
+      duty_match_[idx] = cur ? 1 : 0;
+    }
+  }
+
+  void on_tick_p02(const TickEvent& event) {
+    if (event.tick > last_event_tick_) last_event_tick_ = event.tick;
+    const std::size_t n = target_.known.size();
+    for (const TickResult& r : event.results) {
+      const std::uint32_t idx = r.op.idx;
+      if (idx >= pending_.size()) continue;
+      pending_[idx] = 0;
+      if (r.status == PaintStatus::Ok && idx < n && target_.known[idx] &&
+          r.op.color != 0) {
+        // 与 zzwdsj client.go OK 分支一致：服务器已接受，乐观写入 Belief
+        bel_color_[idx] = r.op.color;
+        bel_known_[idx] = 1;
+        if (event.tick > bel_tick_[idx]) bel_tick_[idx] = event.tick;
+        attempted_[idx] = 1;
+      }
+    }
+    // 声呐观测：接受 tick >= 本地 Belief 的记录（旧观测不倒退覆盖）
+    const SonarSnapshot snap = deps_.board.sonar_snapshot();
+    if (snap.width == width_ && snap.height == height_ &&
+        snap.tick.size() == n && snap.color.size() == n) {
+      for (std::uint32_t idx : target_.known_idx) {
+        const Tick t = snap.tick[idx];
+        if (t == 0 || t < bel_tick_[idx]) continue;
+        const std::uint32_t col = snap.color[idx];
+        if (col == 0) continue;
+        if (bel_known_[idx] && bel_tick_[idx] == t && bel_color_[idx] == col)
+          continue;
+        bel_tick_[idx] = t;
+        bel_color_[idx] = col;
+        bel_known_[idx] = 1;
+      }
+    }
+  }
+
+  void refresh_belief() {
+    std::size_t correct = 0, legal = 0, lost = 0;
+    suspects_.clear();
+    bad_.clear();
+    bad_.reserve(target_.known_idx.size());
+    for (std::uint32_t p : target_.known_idx) {
+      const bool ok = !needs_belief(p);
+      done_[p] = ok ? 1 : 0;
+      if (ok) {
+        ++correct;
+        // 阈值仍需“新鲜且正确”：Belief 本身不设过期（zzwdsj 的 needsPixel
+        // 只判已知颜色），但在持续覆盖下未再观测的旧正确值不可当实时合法，
+        // 否则观测空档会让合法率虚高、60% 恢复阈值永远不触发。
+        const bool fresh =
+            last_event_tick_ != 0 && bel_tick_[p] != 0 &&
+            last_event_tick_ >= bel_tick_[p] &&
+            last_event_tick_ - bel_tick_[p] <= fresh_ticks_;
+        if (fresh) ++legal;
+      } else {
+        bad_.push_back(p);
+        if (bel_known_[p]) {
+          suspects_.insert(p);
+          if (px_lost(p)) ++lost;
+        }
+      }
+    }
+    done_count_ = correct;
+    lost_count_ = lost;
+    legal_ratio_ = target_.known_idx.empty()
+                       ? 1.0
+                       : static_cast<double>(legal) /
+                             static_cast<double>(target_.known_idx.size());
   }
 
   // 刷新声呐快照：维护 suspects（已观测且错）、bad（未观测或错）、合法比例。
@@ -1212,9 +1356,11 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
     }
   }
 
+  bool p02_ = false;
   bool guard_ = false;
   bool recover_ = false;
   std::size_t done_count_ = 0;
+  std::size_t lost_count_ = 0;
   double legal_ratio_ = 0.0;
   double enter_at_ = 0.60;
   double exit_at_ = 0.65;
@@ -1226,6 +1372,17 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
   std::vector<std::size_t> guard_cursor_;
   std::unordered_set<std::uint32_t> suspects_;
   std::vector<std::uint32_t> bad_;
+
+  // P0-2 状态：Belief(color,tick) + attempted + duty。下标为像素 idx。
+  std::vector<std::uint32_t> bel_color_;
+  std::vector<std::uint8_t> bel_known_;
+  std::vector<Tick> bel_tick_;
+  std::vector<std::uint8_t> attempted_;
+  std::vector<double> duty_good_, duty_bad_;
+  std::vector<std::uint8_t> duty_match_;
+  std::vector<Tick> duty_at_;
+  Tick last_duty_us_ = 0;
+  Tick last_refreshed_now_ = 0;
 };
 
 // ===========================================================================
@@ -2622,7 +2779,9 @@ RunResult run_case(const EvalArgs& args, const std::string& scheduler_name,
   else if (scheduler_name == "full-go")
     scheduler = std::make_unique<FullGoScheduler>(deps);
   else if (scheduler_name == "chaos-guard")
-    scheduler = std::make_unique<ChaosGuardScheduler>(deps);
+    scheduler = std::make_unique<ChaosGuardScheduler>(deps, false);
+  else if (scheduler_name == "chaos-guard-p02")
+    scheduler = std::make_unique<ChaosGuardScheduler>(deps, true);
   else
     scheduler = std::make_unique<NewSch1122>(deps);
   scheduler->prepare();
@@ -2828,8 +2987,10 @@ void usage(const char* program) {
   std::printf(
       "usage: %s [options]\n"
       "  --scheduler <name|all>                 调度器：classic / newsch1122 / ref-py /\n"
-      "                                         ref-go / full-go / chaos-guard / naive\n"
-      "                                         （chaos-guard = 全铺满<->sonar+repair 阈值恢复；\n"
+      "                                         ref-go / full-go / chaos-guard /\n"
+      "                                         chaos-guard-p02 / naive\n"
+      "                                         （chaos-guard = 阈值恢复 v1，30s 新鲜窗口；\n"
+      "                                         chaos-guard-p02 = P0-2 Belief/attempted/duty；\n"
       "                                         ref-* / full-go / naive 为测评对照；默认 all）\n"
       "  --scenarios <fill,attack,burst|all>    场景（默认 all）\n"
       "  --width N --height N                   合成目标尺寸（默认 32x24）\n"
@@ -2943,16 +3104,23 @@ int main(int argc, char** argv) {
           name = "ref-py";
         else if (name == "chaosGuard" || name == "chaosguard")
           name = "chaos-guard";
+        else if (name == "chaos-guard-p02" || name == "chaosGuard-p02" ||
+                 name == "chaosguard-p02" || name == "chaosGuardP02" ||
+                 name == "chaos-guard-v2")
+          name = "chaos-guard-p02";
         args.schedulers.push_back(name);
       };
       if (value == "all") {
-        args.schedulers = {"classic", "newsch1122", "ref-py", "ref-go", "full-go", "chaos-guard", "naive"};
+        args.schedulers = {"classic", "newsch1122", "ref-py", "ref-go", "full-go",
+                           "chaos-guard", "chaos-guard-p02", "naive"};
       } else if (value == "classic" || value == "newsch1122" ||
                  value == "new_sch1122" || value == "naive" ||
                  value == "ref-py" || value == "ref-go" ||
                  value == "full-go" || value == "chaos-guard" ||
                  value == "chaosGuard" || value == "chaosguard" ||
-                 value == "singlepool") {
+                 value == "chaos-guard-p02" || value == "chaosGuard-p02" ||
+                 value == "chaosguard-p02" || value == "chaosGuardP02" ||
+                 value == "chaos-guard-v2" || value == "singlepool") {
         add_one(value);
       } else {
         std::fprintf(stderr, "unknown scheduler: %s\n", value.c_str());
