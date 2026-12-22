@@ -28,12 +28,18 @@ SCENARIOS = ["fill", "attack", "burst"]
 SCENARIO_LABEL = {
     "fill": "首遍铺满",
     "attack": "持续抗扰",
+    "hotspot": "局部热点",
+    "collapse": "重创恢复",
     "burst": "突发恢复",
+    "wipe": "大面积覆盖",
 }
 SCENARIO_DESC = {
     "fill": "空画布铺满合成目标（仅 paint 槽）",
-    "attack": "铺满后持续随机覆盖 known 像素（10 px/等效秒，60 s）",
-    "burst": "铺满后每 20 s 一次性覆盖 30 个像素（60 s）",
+    "attack": "铺满后持续随机覆盖 known 像素（默认 10 px/等效秒，60 s）",
+    "hotspot": "铺满后按周期随机覆盖一个局部方块（--hotspot-side 边长，复用 --burst-* 周期/窗口）",
+    "collapse": "铺满后开局一次性静默覆盖 45% known 像素（--collapse-frac），槽位降为 8/8/4，测全图重新正确的恢复时间（窗口 --collapse-ms 默认 120 s）",
+    "burst": "铺满后周期性一次性覆盖若干随机像素（默认 30 px / 20 s，60 s）",
+    "wipe": "铺满后按周期一次性随机覆盖 frac × known 像素（--wipe-frac，复用 --burst-* 周期/窗口）",
 }
 WEIGHTS = {"fill": 0.10, "attack": 0.65, "burst": 0.25}  # 维护导向：铺满 10%，攻击 65%，突发 25%
 
@@ -46,6 +52,8 @@ DISPLAY_NAME = {
     "full-go": "zzwdsj · full-go（完整）",
     "chaos-guard": "chaosGuard v1 · 阈值恢复",
     "chaos-guard-p02": "chaosGuard v2 · P0-2 Belief/duty",
+    "chaos-guard-v3": "chaosGuard v3 · 软区域+尾匹配",
+    "chaos-guard-v4": "chaosGuard v4 · 守卫也走软区域",
     "naive": "naive · 对照基线",
 }
 
@@ -97,6 +105,26 @@ RAW_TABLES = {
         ("avg_hop", "平均跳距", "{:.2f} 格", ""),
     ],
 }
+RAW_TABLES["collapse"] = [
+    ("burst_n", "已恢复重创", "{:.0f}", ""),
+    ("burst_mean_ms", "重创恢复时长", "ms", ""),
+    ("burst_max_ms", "重创恢复上限", "ms", ""),
+    ("burst_unrecovered", "未恢复重创", "{:.0f}", ""),
+    ("corruptions", "覆盖像素", "{:.0f}", ""),
+    ("dirty_avg", "脏像素均值", "{:.1f}", ""),
+    ("dirty_max", "脏像素峰值", "{:.0f}", ""),
+    ("dirty_end", "末端脏像素", "{:.0f}", ""),
+    ("repair_n", "恢复次数", "{:.0f}", ""),
+    ("repair_mean_ms", "修复均值", "ms", ""),
+    ("repair_p95_ms", "修复 p95", "ms", ""),
+    ("ok_repair", "repair OK", "{:.0f}", ""),
+    ("ok_sonar", "sonar OK", "{:.0f}", ""),
+    ("noop_pct", "空转占比", "{:.1f} %", ""),
+    ("ok_per_s", "吞吐", "{:.2f} ops/s", ""),
+    ("avg_hop", "平均跳距", "{:.2f} 格", ""),
+]
+RAW_TABLES["hotspot"] = RAW_TABLES["burst"]
+RAW_TABLES["wipe"] = RAW_TABLES["burst"]
 
 
 def esc(s):
@@ -314,6 +342,12 @@ def metric_duel_chart(rows, scheds, colors, raw_by_scen):
 
 def build_html(paths, groups, scored, per_seed, scheds, colors, args,
                history=None):
+    hard_suite = getattr(args, "suite", "default") == "hard"
+    page_title = "调度器硬配置排行榜（高区分度）" if hard_suite else "调度器测评排行榜"
+    weight_txt = " + ".join(
+        f"{SCENARIO_LABEL[scen]} {WEIGHTS[scen] * 100:.0f}%" for scen in SCENARIOS)
+    scen_count_cn = {3: "三", 4: "四", 5: "五"}.get(len(SCENARIOS),
+                                                    str(len(SCENARIOS)))
     keys = {scen: pick_key(groups, scen) for scen in SCENARIOS}
     raw_by_scen = {scen: groups[keys[scen]] if keys[scen] else {} for scen in SCENARIOS}
 
@@ -375,7 +409,7 @@ def build_html(paths, groups, scored, per_seed, scheds, colors, args,
     parts = []
     parts.append('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">')
     parts.append('<meta name="viewport" content="width=device-width,initial-scale=1">')
-    parts.append("<title>调度器测评排行榜</title>")
+    parts.append(f"<title>{esc(page_title)}</title>")
     parts.append(f"<style>{CSS}</style></head><body>")
 
     parts.append(
@@ -386,10 +420,15 @@ def build_html(paths, groups, scored, per_seed, scheds, colors, args,
     parts.append('<div class="wrap">')
 
     k_any = keys.get("attack") or keys.get("fill") or next(iter(groups))
+    hero_extra = (
+        "硬配置：48×36 画布、槽位 24/32/8、corrupt 25 px/s、attack 60 s、"
+        "事件窗口 70 s / 周期 15 s、burst 30 px、热点方块 10×10、"
+        "重创一次性覆盖 45%（collapse，槽位 8/8/4，120 s 窗口）。"
+        if hard_suite else "")
     parts.append(
-        '<div class="hero"><div><h1>调度器测评排行榜</h1>'
+        f'<div class="hero"><div><h1>{esc(page_title)}</h1>'
         f'<p class="hero-sub">真实客户端栈（WorkConnection / Board / TokenPainter / 调度器）对接进程内模拟服务端。'
-        f'三个场景各跑 {len(paths)} 个随机种子，场景得分 0–100，综合指数（维护导向）= 首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%。</p></div></div>'
+        f'{scen_count_cn} 个场景各跑 {len(paths)} 个随机种子，场景得分 0–100，综合指数（维护导向）= {weight_txt}。{hero_extra}</p></div></div>'
     )
     parts.append(
         '<div class="chips">'
@@ -437,8 +476,11 @@ def build_html(paths, groups, scored, per_seed, scheds, colors, args,
     # ---------------- 排行榜表 ----------------
     parts.append('<h2>排行榜<span class="hint">综合指数与关键指标；鼠标悬停查看更细指标见下方</span></h2>')
     parts.append('<div class="card table-wrap"><table><thead><tr>')
+    hotspot_th = '<th class="num">局部热点</th>' if "hotspot" in SCENARIOS else ""
+    collapse_th = '<th class="num">重创恢复</th>' if "collapse" in SCENARIOS else ""
     parts.append('<th>排名</th><th>调度器</th><th>综合指数</th><th class="num">首遍铺满</th>'
-                 '<th class="num">持续抗扰</th><th class="num">突发恢复</th>'
+                 '<th class="num">持续抗扰</th>' + hotspot_th + collapse_th +
+                 '<th class="num">突发恢复</th>'
                  '<th class="num">首遍吞吐</th><th class="num">局部性</th><th class="num">修复延迟 p95</th></tr></thead><tbody>')
     for rank, s in enumerate(ranked, 1):
         o = overall[s]
@@ -455,7 +497,10 @@ def build_html(paths, groups, scored, per_seed, scheds, colors, args,
             f'<div class="sub">t90 {esc(fmt_ms(raw("fill", s, "fill90_ms")))}</div></td>'
             f'<td class="num"><div class="big">{scen_means[s]["attack"]:.1f}<span class="sub"> / 100</span></div>'
             f'<div class="sub">末端脏 {raw_text("attack", s, "dirty_end", "{:.0f}")} px</div></td>'
-            f'<td class="num"><div class="big">{scen_means[s]["burst"]:.1f}<span class="sub"> / 100</span></div>'
+            + (f'<td class="num"><div class="big">{scen_means[s]["hotspot"]:.1f}<span class="sub"> / 100</span></div>'
+               f'<div class="sub">恢复均值 {raw_text("hotspot", s, "burst_mean_ms", "ms")}</div></td>'
+               if "hotspot" in SCENARIOS else "")
+            + f'<td class="num"><div class="big">{scen_means[s]["burst"]:.1f}<span class="sub"> / 100</span></div>'
             f'<div class="sub">未恢复 {raw_text("burst", s, "burst_unrecovered", "{:.0f}")} 次</div></td>'
             f'<td class="num"><div class="big">{raw_text("fill", s, "ok_per_s", "{:.1f}")}</div>'
             f'<div class="sub">ops/s</div></td>'
@@ -517,6 +562,9 @@ def build_html(paths, groups, scored, per_seed, scheds, colors, args,
         ("attack", "ok_repair", "repair 槽 OK 笔数", "↑", lambda v: "–" if v is None else f"{v:.0f}"),
         ("attack", "noop_pct", "攻击窗口空转占比", "↓", lambda v: "–" if v is None else f"{v:.1f} %"),
         ("attack", "ok_per_s", "攻击窗口吞吐", "↑", lambda v: "–" if v is None else f"{v:.2f} ops/s"),
+        ("collapse", "burst_mean_ms", "重创恢复时长", "↓", fmt_ms),
+        ("collapse", "burst_unrecovered", "未恢复重创次数", "↓", lambda v: "–" if v is None else f"{v:.1f} 次"),
+        ("collapse", "dirty_avg", "重创窗口脏像素均值", "↓", lambda v: "–" if v is None else f"{v:.1f} px"),
         ("burst", "burst_unrecovered", "未恢复爆发次数", "↓", lambda v: "–" if v is None else f"{v:.1f} 次"),
         ("burst", "dirty_end", "爆发窗口末端脏像素", "↓", lambda v: "–" if v is None else f"{v:.0f} px"),
         ("burst", "ok_repair", "repair 槽 OK 笔数", "↑", lambda v: "–" if v is None else f"{v:.0f}"),
@@ -544,11 +592,23 @@ def build_html(paths, groups, scored, per_seed, scheds, colors, args,
     # ---------------- 方法说明 ----------------
     parts.append('<div class="card notes"><b>测评方法</b><ul>')
     parts.append('<li><b>被测对象</b>：真实客户端栈（WorkConnection + Board + TokenPainter + 调度器）；仅传输层替换为进程内模拟服务端（同协议 RULES/TICK/BATCH、按 uid 冷却、声呐菱形反馈、随机覆盖注入）。</li>')
-    parts.append('<li><b>场景</b>：fill = 空画布铺满 32×24 合成彩色目标（仅 paint 槽）；attack = 铺满后 60 s 内按 10 px/等效秒持续随机覆盖并观察恢复；burst = 铺满后每 20 s 一次性覆盖 30 px（60 s 窗口）。</li>')
-    parts.append(f'<li><b>评分</b>：每场景内按维度做<b>反对数稳健 Z 归一化</b>——cost/gain 指标取方向化对数（cost: −ln x，gain: ln x），以组内中位数为中心、max(1.4826·MAD, IQR/1.349, 0.15) 为尺度，截断到 ±2.5 后经 sigmoid 映射到 0–1（百分比/比例类保留绝对 1−x/100 或 x/100；修复延迟乘覆盖因子防止"修得少→均值低"的幸存者偏差）；再按维度权重加权几何平均 ×100。综合指数以<b>维护为主</b>：铺满 10% + 攻击 65% + 突发 25%；attack 权重向修复结果倾斜（战损恢复率 3.0、修复均值/p95 各 1.5、修复产出 0.4、覆盖 0.3；吞吐 0.4、冷却 0.1、空转 0.3、局部性 0.2）。</li>')
+    if hard_suite:
+        scen_note = (
+            f"硬配置（--preset hard）：fill = 空画布铺满 {args.width}×{args.height} 合成彩色目标（仅 paint 槽）；"
+            "attack = 铺满后 60 s 内按 25 px/等效秒持续随机覆盖并观察恢复；"
+            "hotspot = 铺满后每 15 s 随机覆盖一个 10×10 局部方块（70 s 窗口）；"
+            "collapse = 铺满后开局一次性静默覆盖 45% known 像素、之后不再注入，槽位限定 8/8/4，测量全图重新正确的恢复时间与积分脏像素（120 s 窗口，所有策略自然恢复完成，避免 70 s 边界截断）；"
+            "burst = 铺满后每 15 s 一次性覆盖 30 px（70 s 窗口）。")
+    else:
+        scen_note = (
+            "fill = 空画布铺满 32×24 合成彩色目标（仅 paint 槽）；"
+            "attack = 铺满后 60 s 内按 10 px/等效秒持续随机覆盖并观察恢复；"
+            "burst = 铺满后每 20 s 一次性覆盖 30 px（60 s 窗口）。")
+    parts.append(f'<li><b>场景</b>：{esc(scen_note)}</li>')
+    parts.append(f'<li><b>评分</b>：每场景内按维度做<b>反对数稳健 Z 归一化</b>——cost/gain 指标取方向化对数（cost: −ln x，gain: ln x），以组内中位数为中心、max(1.4826·MAD, IQR/1.349, 0.15) 为尺度，截断到 ±2.5 后经 sigmoid 映射到 0–1（百分比/比例类保留绝对 1−x/100 或 x/100；修复延迟乘覆盖因子防止"修得少→均值低"的幸存者偏差）；再按维度权重加权几何平均 ×100。综合指数以<b>维护为主</b>：{weight_txt}；attack 权重向修复结果倾斜（战损恢复率 3.0、修复均值/p95 各 1.5、修复产出 0.4、覆盖 0.3；吞吐 0.4、冷却 0.1、空转 0.3、局部性 0.2）；collapse 权重向重创恢复倾斜（恢复率 2.4、恢复时长 1.4、恢复上限 0.6、未恢复 1.2、脏像素均值 1.2；吞吐 0.4、冷却 0.1、空转 0.2、局部性 0.2）。</li>')
     parts.append(f'<li><b>统计</b>：{len(paths)} 个随机种子独立运行；综合指数报 mean 与 95% CI（±1.96·σ/√n，n&lt;2 时为 0）；原始指标为多 seed 均值 ± 标准差。</li>')
-    parts.append('<li><b>来源</b>：<code>ref-py</code> = concertb/lgs-paintboard-2027-py 的调度主干（单池、蛇形切片、96 格内最近 suspect 修复）；<code>ref-go</code> = zzwdsj/LGS-Paintboard-2027-GPT-plan 的调度主干（单池、Hilbert 切片、全局最近修复）；<code>full-go</code> = 同一 zzwdsj 的完整调度层移植（双层目标、六线工作区+邻区协防/拍卖、瓦片权重 VisualScore、token 前景/背景交接、duty 判定、scout 巡检；caption/选址/尺寸自适应属 Bot 层未测；离线模拟服务端无公共流，空闲 token 用声呐密铺中心巡逻取观测）；<code>naive</code> = 正确检查冷却的行序轮询基线（无局部性/修复/声呐）；<code>chaos-guard</code>（chaosGuard v1）= 本仓库阈值恢复基线（单池不预分区，初始/恢复全铺满，第一遍后全部 sonar+repair；30s 新鲜窗口估算合法像素率 &lt;60% 进恢复、&gt;65% 回守卫）；<code>chaos-guard-p02</code>（chaosGuard v2）= P0-2 状态模型（Belief tick 单调 + 乐观 OK + attempted + duty 2min 半衰判丢；阈值合法率由 Belief + 新鲜度重建）；<code>classic</code> / <code>newsch1122</code> 为本仓库策略。</li>')
-    parts.append('<li><b>口径提示</b>：等效毫秒按时间加速比换算；槽位 16/20/4 固定；不同配置（槽位/scale/场景）的综合指数不可直接比较；修复 p95 样本少时波动大，需结合恢复次数与脏像素一起看。</li>')
+    parts.append('<li><b>来源</b>：<code>ref-py</code> = concertb/lgs-paintboard-2027-py 的调度主干（单池、蛇形切片、96 格内最近 suspect 修复）；<code>ref-go</code> = zzwdsj/LGS-Paintboard-2027-GPT-plan 的调度主干（单池、Hilbert 切片、全局最近修复）；<code>full-go</code> = 同一 zzwdsj 的完整调度层移植（双层目标、六线工作区+邻区协防/拍卖、瓦片权重 VisualScore、token 前景/背景交接、duty 判定、scout 巡检；caption/选址/尺寸自适应属 Bot 层未测；离线模拟服务端无公共流，空闲 token 用声呐密铺中心巡逻取观测）；<code>naive</code> = 正确检查冷却的行序轮询基线（无局部性/修复/声呐）；<code>chaos-guard</code>（chaosGuard v1）= 本仓库阈值恢复基线（单池不预分区，初始/恢复全铺满，第一遍后全部 sonar+repair；30s 新鲜窗口估算合法像素率 &lt;60% 进恢复、&gt;65% 回守卫）；<code>chaos-guard-p02</code>（chaosGuard v2）= P0-2 状态模型（Belief tick 单调 + 乐观 OK + attempted + duty 2min 半衰判丢；阈值合法率由 Belief + 新鲜度重建）；<code>chaos-guard-v3</code>（chaosGuard v3）= 在 v2 上把全铺满/恢复选点改为动态软区域（按各 token 当前位置每 0.2s 等效重算全图 Voronoi 归属，本区 d、跨区 d+4+d/5 软代价）与尾部匹配（剩余候选 ≤2×槽位时全局距离升序贪心匹配）；<code>classic</code> / <code>newsch1122</code> 为本仓库策略。</li>')
+    parts.append(f'<li><b>口径提示</b>：等效毫秒按时间加速比换算；槽位 {k_any[1]}/{k_any[2]}/{k_any[3]} 固定；不同配置（槽位/scale/场景）的综合指数不可直接比较；修复 p95 样本少时波动大，需结合恢复次数与脏像素一起看。</li>')
     parts.append('</ul></div>')
     parts.append('<div class="footer">generated by tools/scheduler_leaderboard.py · 数据源：'
                  + esc(", ".join(Path(p).name for p in paths)) + "</div>")
@@ -588,7 +648,9 @@ def discover_versions(root):
         return out
     for d in sorted(rootp.iterdir(), key=lambda x: [int(t) if t.isdigit() else t
                                                      for t in re.split(r"(\d+)", x.name)]):
-        if not d.is_dir():
+        if not d.is_dir() or d.name == "hard" or d.name.startswith("hard-"):
+            # hard/ 与 hard-*/ 是独立硬配置套件（5 场景/不同权重），
+            # 不并入默认版本记录
             continue
         csvs = sorted(str(p) for p in d.glob("*.csv"))
         if csvs:
@@ -600,11 +662,18 @@ def main(argv):
     ap = argparse.ArgumentParser(description="调度器测评排行榜（AA 风格）")
     ap.add_argument("csv", nargs="+", help="scheduler-eval --csv 产生的文件（每个可为一个 seed）")
     ap.add_argument("--html", default="scheduler_leaderboard.html")
+    ap.add_argument("--suite", choices=["default", "hard"], default="default",
+                    help="hard：高区分度硬配置（场景 fill/attack/hotspot/collapse/burst，权重 10/35/20/20/15）")
     ap.add_argument("--history-dir", default="",
                     help="版本归档目录：每个 <version>/*.csv 子目录算一个版本，排行榜额外输出每版本一栏的版本记录")
     ap.add_argument("--width", type=int, default=32)
     ap.add_argument("--height", type=int, default=24)
     args = ap.parse_args(argv)
+    if args.suite == "hard":
+        SCENARIOS[:] = ["fill", "attack", "hotspot", "collapse", "burst"]
+        WEIGHTS.clear()
+        WEIGHTS.update({"fill": 0.10, "attack": 0.35, "hotspot": 0.20,
+                        "collapse": 0.20, "burst": 0.15})
 
     paths = args.csv
     per_seed = []

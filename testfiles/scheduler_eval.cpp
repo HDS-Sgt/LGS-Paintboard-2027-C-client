@@ -133,9 +133,18 @@ struct EvalArgs {
   std::uint64_t fill_limit_ms = 180000;
   std::uint64_t attack_ms = 60000;
   std::uint64_t burst_ms = 60000;
+  std::uint64_t collapse_ms = 120000; // collapse 重创恢复窗口
   double corrupt_rate = 10.0; // 像素 / 等效秒
   std::uint64_t burst_period_ms = 20000;
   std::uint32_t burst_size = 30;
+  std::uint32_t hotspot_side = 10; // hotspot 场景：局部方块边长
+  double wipe_frac = 0.25;         // wipe 场景：每次被覆盖的 known 像素比例
+  double collapse_frac = 0.45;     // collapse 场景：一次性覆盖的 known 像素比例
+  // collapse 场景：重创后基础设施受限（更少 paint/repair/sonar 槽），
+  // 用于检验阈值恢复/全铺满策略；其它场景仍用 paint_slots/repair_slots/sonar_slots。
+  std::uint32_t collapse_paint_slots = 8;
+  std::uint32_t collapse_repair_slots = 8;
+  std::uint32_t collapse_sonar_slots = 4;
   std::uint64_t seed = 20261217;
   std::uint32_t paint_ms = 250;
   std::uint32_t repair_ms = 500;
@@ -946,6 +955,16 @@ class RefGoScheduler final : public PoolRefScheduler {
 //   duty）：观测只接受 tick>=belTick 的记录；OK 结果乐观写入；duty 按目标/非
 //   目标显示时间做 2min 半衰判定丢失（5s 下限、ratio 0.5）；阈值合法率改由
 //   Belief 重建（未知按不合法），不再依赖 30s 轮询新鲜窗口。
+// chaos-guard-v3：在 p02 上把“全铺满/恢复”的选点升级为动态软区域 + 尾部匹配：
+//   * 动态软区域：按当前各 token 位置周期性（c0/5 ≈ 0.2s 等效）重算全图
+//     Voronoi 归属 owner[idx]（无位置的槽位沿行序均匀取虚拟锚点）；槽位按
+//     “本区 d、跨区 d+4+d/5” 的软代价选最近可画点（本区近点始终优先，本区
+//     无可画点时可跨区抢占；每归属周期跨区次数上限 = 槽位数 S 仅作安全阀），
+//     不写死静态分区。
+//   * 尾部匹配：当剩余非 pending 候选 <= tail_k(默认2)×槽位数 时，构造槽位×
+//     像素距离矩阵，按距离升序贪心匹配（每槽/每像素至多一次），最小化收尾
+//     总跳距，避免多个 token 交叉抢跑与长距离收尾。
+//   仍未改守卫模式（step_guard）与瓦片权重（后续 P1-1/P1-3）。
 //   1) 初始/恢复模式（all-paint）：所有槽位都找离自己最近的未确认/不合法像素
 //      重画；不预分配区域，token 位置散乱时也能工作。第一遍完成后进入守卫。
 //   2) 守卫模式（sonar+repair）：所有槽位先修已知错误（suspects），没有错误时
@@ -956,8 +975,12 @@ class RefGoScheduler final : public PoolRefScheduler {
 //      回差防抖) 再回到守卫。默认新鲜窗口 30s 等效时间。
 class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
  public:
-  explicit ChaosGuardScheduler(SchedulerDeps deps, bool p02 = false)
-      : EvalPoolSchedulerBase(deps), p02_(p02) {}
+  explicit ChaosGuardScheduler(SchedulerDeps deps, bool p02 = false,
+                               bool soft = false, bool soft_v4 = false)
+      : EvalPoolSchedulerBase(deps),
+        p02_(p02),
+        soft_(soft),
+        soft_v4_(soft_v4) {}
 
   void prepare() override {
     init_common();
@@ -997,6 +1020,53 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
       duty_at_.assign(n, 0);
       last_duty_us_ = 0;
       last_refreshed_now_ = 0;
+    }
+    if (soft_) {
+      const std::size_t n = static_cast<std::size_t>(width_) * height_;
+      owner_.assign(n, kNoOwner);
+      x_of_.resize(n);
+      y_of_.resize(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        x_of_[i] = static_cast<std::uint16_t>(i % width_);
+        y_of_[i] = static_cast<std::uint16_t>(i / width_);
+      }
+      Tick region_div = 5;
+      if (const char* e = std::getenv("CHAOS_REGION_DIV"))
+        region_div = static_cast<Tick>(
+            std::max<long long>(1, std::atoll(e)));
+      region_period_ = std::max<Tick>(1, c0_ / region_div);
+      last_owner_now_ = 0;
+      owners_ready_ = false;
+      steals_epoch_ = 0;
+      steal_budget_ = std::max<std::size_t>(4, pool_.size());
+      if (const char* e = std::getenv("CHAOS_STEAL_BUDGET"))
+        steal_budget_ = static_cast<std::size_t>(
+            std::max<long long>(0, std::atoll(e)));
+      tail_k_ = 2;
+      if (const char* e = std::getenv("CHAOS_TAIL_K"))
+        tail_k_ = static_cast<std::size_t>(
+            std::max(0.0, std::atof(e)));
+      steal_base_ = 4;
+      steal_pct_ = 20;
+      if (const char* e = std::getenv("CHAOS_STEAL_BASE"))
+        steal_base_ = static_cast<std::uint32_t>(
+            std::max<long long>(0, std::atoll(e)));
+      if (const char* e = std::getenv("CHAOS_STEAL_PCT"))
+        steal_pct_ = static_cast<std::uint32_t>(
+            std::max<long long>(0, std::atoll(e)));
+      // 守卫阶段的 suspect 修复也走软区域代价。仅 `chaos-guard-v4` 默认开启
+      // （`chaos-guard-v3` 保持归档行为，可用 CHAOS_GUARD_SOFT=1 强制开）。
+      guard_soft_ = soft_v4_;
+      if (const char* e = std::getenv("CHAOS_GUARD_SOFT"))
+        guard_soft_ = std::atoll(e) != 0;
+      guard_soft_base_ = steal_base_;
+      guard_soft_pct_ = steal_pct_;
+      if (const char* e = std::getenv("CHAOS_GUARD_SOFT_BASE"))
+        guard_soft_base_ = static_cast<std::uint32_t>(
+            std::max<long long>(0, std::atoll(e)));
+      if (const char* e = std::getenv("CHAOS_GUARD_SOFT_PCT"))
+        guard_soft_pct_ = static_cast<std::uint32_t>(
+            std::max<long long>(0, std::atoll(e)));
     }
   }
 
@@ -1079,8 +1149,8 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
                                  pool_.size());
     guard_cursor_.assign(pool_.size(), 0);
     if (std::getenv("CHAOS_DEBUG"))
-      std::fprintf(stderr, "[chaos%s] enter guard (legal=%.1f%% lost=%zu)\n",
-                   p02_ ? "-p02" : "", legal_ratio_ * 100.0, lost_count_);
+      std::fprintf(stderr, "[chaos-%s] enter guard (legal=%.1f%% lost=%zu)\n",
+                   dbg_tag(), legal_ratio_ * 100.0, lost_count_);
   }
 
   void set_mode(bool rec, Tick now) {
@@ -1088,8 +1158,8 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
       return;
     recover_ = rec;
     if (std::getenv("CHAOS_DEBUG"))
-      std::fprintf(stderr, "[chaos%s] t=%.1fs -> %s (legal=%.1f%% lost=%zu)\n",
-                   p02_ ? "-p02" : "", static_cast<double>(now) / 1e6,
+      std::fprintf(stderr, "[chaos-%s] t=%.1fs -> %s (legal=%.1f%% lost=%zu)\n",
+                   dbg_tag(), static_cast<double>(now) / 1e6,
                    rec ? "RECOVER(all-paint)" : "GUARD(sonar+repair)",
                    legal_ratio_ * 100.0, lost_count_);
   }
@@ -1139,6 +1209,7 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
   void on_tick_p02(const TickEvent& event) {
     if (event.tick > last_event_tick_) last_event_tick_ = event.tick;
     const std::size_t n = target_.known.size();
+
     for (const TickResult& r : event.results) {
       const std::uint32_t idx = r.op.idx;
       if (idx >= pending_.size()) continue;
@@ -1187,7 +1258,16 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
             last_event_tick_ != 0 && bel_tick_[p] != 0 &&
             last_event_tick_ >= bel_tick_[p] &&
             last_event_tick_ - bel_tick_[p] <= fresh_ticks_;
-        if (fresh) ++legal;
+        if (fresh) {
+          ++legal;
+        } else {
+          // 过期但 Belief 仍正确的像素也要进 bad_：否则大画布首遍耗时
+          // > 新鲜窗口时合法率会跌破阈值进入 RECOVER，但 bad_ 里只有
+          // 未知/错误像素、没有可执行任务，调度器永久空转（实测 64×48
+          // 首遍 45s 时触发）。把过期像素当作“待重新观测”重画即可刷新
+          // 新鲜度与声呐，恢复后合法率回升回 GUARD。
+          bad_.push_back(p);
+        }
       } else {
         bad_.push_back(p);
         if (bel_known_[p]) {
@@ -1251,8 +1331,222 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
                              static_cast<double>(target_.known_idx.size());
   }
 
+  // ---- 动态软区域 + 尾部匹配（v3）----
+  bool ready_limit(const SlotView& v, Tick now, bool& bounded,
+                   std::int64_t& max_d) const {
+    // 与 TokenPainter::ready_for 等价：可画性随曼哈顿距离单调变差，因此
+    // 当前只有 d <= max_d 的目标可立即提交（bounded=false 表示任意距离）。
+    if (!v.bound || v.not_before > now) return false;
+    if (!v.has_projected) {
+      bounded = false;
+      max_d = 0;
+      return true;
+    }
+    if (now < v.projected_time) return false;
+    const Tick elapsed = now - v.projected_time;
+    if (elapsed < c0_) return false;
+    if (k_ == 0) {
+      bounded = false;
+      max_d = 0;
+      return true;
+    }
+    bounded = true;
+    max_d = static_cast<std::int64_t>(elapsed - c0_) /
+            static_cast<std::int64_t>(k_);
+    return true;
+  }
+
+  std::uint32_t mdist(std::uint32_t ax, std::uint32_t ay,
+                      std::uint32_t bx, std::uint32_t by) const {
+    return static_cast<std::uint32_t>(std::abs(static_cast<int>(ax) -
+                                               static_cast<int>(bx)) +
+                                      std::abs(static_cast<int>(ay) -
+                                               static_cast<int>(by)));
+  }
+
+  std::uint32_t pdist(std::uint32_t from, std::uint32_t idx) const {
+    return mdist(x_of_[from], y_of_[from], x_of_[idx], y_of_[idx]);
+  }
+
+  // 没有位置的槽位（刚绑定/异常重绑）用沿行序均匀分布的虚拟锚点代替，
+  // 避免所有槽位都堆在 (0,0) 导致归属退化。
+  std::uint32_t anchor_pos(std::size_t p, const SlotView& v) const {
+    if (has_pos(v)) return pos_of(v);
+    const std::size_t n = x_of_.size();
+    const std::size_t S = std::max<std::size_t>(1, pool_.size());
+    if (n == 0) return 0;
+    return static_cast<std::uint32_t>(((p * n) / S) % n);
+  }
+
+  void refresh_owners(Tick now, bool force) {
+    if (!force && owners_ready_ && now >= last_owner_now_ &&
+        now - last_owner_now_ < region_period_)
+      return;
+    const std::size_t n = owner_.size();
+    owner_.assign(n, kNoOwner);
+    struct Anchor {
+      std::size_t slot;
+      std::uint32_t pos;
+    };
+    std::vector<Anchor> anchors;
+    anchors.reserve(pool_.size());
+    for (std::size_t p = 0; p < pool_.size(); ++p) {
+      const SlotView v = pool_[p]->view();
+      if (!v.bound || v.want_bind || v.retired) continue;
+      anchors.push_back({p, anchor_pos(p, v)});
+    }
+    owners_ready_ = true;
+    last_owner_now_ = now;
+    steals_epoch_ = 0;
+    if (anchors.empty()) return;
+    for (std::uint32_t idx : target_.known_idx) {
+      const std::uint32_t ix = x_of_[idx];
+      const std::uint32_t iy = y_of_[idx];
+      std::uint32_t best_d = UINT32_MAX;
+      std::size_t best_slot = 0;
+      for (const Anchor& a : anchors) {
+        const std::uint32_t d =
+            mdist(ix, iy, x_of_[a.pos], y_of_[a.pos]);
+        if (d < best_d || (d == best_d && a.slot < best_slot)) {
+          best_d = d;
+          best_slot = a.slot;
+        }
+      }
+      owner_[idx] = static_cast<std::uint16_t>(best_slot);
+    }
+  }
+
+  const char* dbg_tag() const {
+    return soft_v4_ ? "v4" : (soft_ ? "v3" : (p02_ ? "p02" : "v1"));
+  }
+
+  std::uint32_t steal_cost(std::uint32_t d) const {
+    // 软区域：跨区候选有效代价 = d + base + d*pct/100（默认 4 + 20%）。
+    return d + steal_base_ + d * steal_pct_ / 100;
+  }
+
+  struct SoftSlot {
+    std::size_t p;
+    SlotView v;
+    std::uint32_t from;
+    bool has_from;
+    bool can;
+    bool bounded;
+    std::int64_t max_d;
+  };
+
+  // 动态软区域派发（soft_）：优先本 Voronoi 区域最近可画点，否则跨区抢占；
+  // 剩余候选 <= tail_k_×槽位数 时改用全局贪心匹配收尾。
+  std::size_t soft_select_and_submit(
+      Tick now, const std::vector<std::uint32_t>& cand,
+      std::uint32_t steal_base = UINT32_MAX,
+      std::uint32_t steal_pct = UINT32_MAX, bool use_tail = true) {
+    if (cand.empty() || pool_.empty()) return 0;
+    if (steal_base == UINT32_MAX) steal_base = steal_base_;
+    if (steal_pct == UINT32_MAX) steal_pct = steal_pct_;
+    refresh_owners(now, false);
+
+    std::vector<SoftSlot> slots;
+    slots.reserve(pool_.size());
+    for (std::size_t p = 0; p < pool_.size(); ++p) {
+      const SlotView v = pool_[p]->view();
+      if (!idle(v)) continue;
+      SoftSlot s;
+      s.p = p;
+      s.v = v;
+      s.has_from = has_pos(v);
+      s.from = s.has_from ? pos_of(v) : 0;
+      bool bounded = false;
+      std::int64_t max_d = 0;
+      s.can = ready_limit(v, now, bounded, max_d);
+      s.bounded = bounded;
+      s.max_d = max_d;
+      slots.push_back(s);
+    }
+    if (slots.empty()) return 0;
+    std::size_t sent = 0;
+
+    // ---- 尾部：全局贪心匹配（距离升序，每槽/每像素至多一次）----
+    if (use_tail && tail_k_ > 0 && cand.size() <= tail_k_ * pool_.size()) {
+      struct Pair {
+        std::uint32_t d;
+        std::uint32_t si;
+        std::uint32_t idx;
+      };
+      std::vector<Pair> pairs;
+      pairs.reserve(slots.size() * cand.size());
+      for (std::size_t si = 0; si < slots.size(); ++si) {
+        const SoftSlot& s = slots[si];
+        if (!s.can) continue;
+        for (std::uint32_t idx : cand) {
+          if (pending_[idx]) continue;
+          const std::uint32_t d = s.has_from ? pdist(s.from, idx) : idx;
+          if (s.bounded && static_cast<std::int64_t>(d) > s.max_d) continue;
+          pairs.push_back({d, static_cast<std::uint32_t>(si), idx});
+        }
+      }
+      std::sort(pairs.begin(), pairs.end(),
+                [](const Pair& a, const Pair& b) {
+                  if (a.d != b.d) return a.d < b.d;
+                  if (a.si != b.si) return a.si < b.si;
+                  return a.idx < b.idx;
+                });
+      std::vector<std::uint8_t> used_slot(slots.size(), 0);
+      // 像素已在本轮被匹配/已被看过的标记（cand 无重复）
+      std::vector<std::uint8_t> taken(target_.known.size(), 0);
+      for (const Pair& pr : pairs) {
+        if (used_slot[pr.si] || taken[pr.idx] || pending_[pr.idx]) continue;
+        IPainter* painter = pool_[slots[pr.si].p];
+        if (!painter->ready_for(pr.idx, now, c0_, k_, width_)) continue;
+        used_slot[pr.si] = 1;
+        taken[pr.idx] = 1;
+        if (submit_op(painter, pr.idx, now)) ++sent;
+      }
+      return sent;
+    }
+
+    // ---- 常规：软区域代价选择（本区 d，跨区 d + 惩罚），跨区预算作安全阀 ----
+    for (const SoftSlot& s : slots) {
+      if (!s.can) continue;
+      std::uint32_t best = UINT32_MAX;
+      std::uint32_t best_cost = UINT32_MAX;
+      bool best_own = false;
+      const bool can_steal = steals_epoch_ < steal_budget_;
+      for (std::uint32_t idx : cand) {
+        if (pending_[idx]) continue;
+        const std::uint32_t d = s.has_from ? pdist(s.from, idx) : idx;
+        if (s.bounded && static_cast<std::int64_t>(d) > s.max_d) continue;
+        const bool own = static_cast<std::size_t>(owner_[idx]) == s.p;
+        if (!own && !can_steal) continue;
+        const std::uint32_t cost =
+            own ? d : d + steal_base + d * steal_pct / 100;
+        if (cost < best_cost || (cost == best_cost && own && !best_own)) {
+          best_cost = cost;
+          best = idx;
+          best_own = own;
+        }
+      }
+      if (best == UINT32_MAX) continue;
+      IPainter* painter = pool_[s.p];
+      if (painter->ready_for(best, now, c0_, k_, width_) &&
+          submit_op(painter, best, now)) {
+        ++sent;
+        if (!best_own) ++steals_epoch_;
+      }
+    }
+    return sent;
+  }
+
   // 初始全铺满：每个槽位选离当前位置最近的未完成像素（不预分区）。
   void step_fill(Tick now) {
+    if (soft_) {
+      std::vector<std::uint32_t> cand;
+      cand.reserve(target_.known_idx.size());
+      for (std::uint32_t idx : target_.known_idx)
+        if (!done_[idx] && !pending_[idx]) cand.push_back(idx);
+      soft_select_and_submit(now, cand);
+      return;
+    }
     for (std::size_t p = 0; p < pool_.size(); ++p) {
       IPainter* painter = pool_[p];
       const SlotView view = painter->view();
@@ -1277,6 +1571,15 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
 
   // 恢复模式：所有槽位找最近的 bad 像素（未知/错误）重画。
   void step_recover(Tick now) {
+    if (soft_) {
+      std::vector<std::uint32_t> cand;
+      cand.reserve(bad_.size());
+      for (std::uint32_t idx : bad_)
+        if (idx < done_.size() && target_.known[idx] && !pending_[idx])
+          cand.push_back(idx);
+      soft_select_and_submit(now, cand);
+      return;
+    }
     if (bad_.empty()) return;
     for (std::size_t p = 0; p < pool_.size(); ++p) {
       IPainter* painter = pool_[p];
@@ -1309,6 +1612,20 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
         any_suspect = true;
         break;
       }
+    // 试验：守卫的 suspect 修复也走软区域（本区 d / 跨区 d+惩罚），
+    // 替代 v1 的「每槽纯最近 suspect」。仅当 CHAOS_GUARD_SOFT=1 时启用。
+    if (soft_ && guard_soft_ && any_suspect) {
+      std::vector<std::uint32_t> cand;
+      cand.reserve(suspects_.size());
+      for (std::uint32_t s : suspects_)
+        if (s < pending_.size() && !pending_[s] && !done_[s]) cand.push_back(s);
+      if (!cand.empty()) {
+        soft_select_and_submit(now, cand, guard_soft_base_,
+                               guard_soft_pct_, /*use_tail=*/false);
+        // 有 suspect 时不跑远巡（保持 v1 语义）：本轮无可画就等待
+        return;
+      }
+    }
     for (std::size_t p = 0; p < pool_.size(); ++p) {
       IPainter* painter = pool_[p];
       const SlotView view = painter->view();
@@ -1356,7 +1673,10 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
     }
   }
 
+  static constexpr std::uint16_t kNoOwner = 0xFFFF;
   bool p02_ = false;
+  bool soft_ = false;
+  bool soft_v4_ = false;
   bool guard_ = false;
   bool recover_ = false;
   std::size_t done_count_ = 0;
@@ -1383,6 +1703,22 @@ class ChaosGuardScheduler final : public EvalPoolSchedulerBase {
   std::vector<Tick> duty_at_;
   Tick last_duty_us_ = 0;
   Tick last_refreshed_now_ = 0;
+
+  // v3 动态软区域 + 尾部匹配状态
+  Tick region_period_ = 0;
+  Tick last_owner_now_ = 0;
+  bool owners_ready_ = false;
+  std::size_t steals_epoch_ = 0;
+  std::size_t steal_budget_ = 0;
+  std::size_t tail_k_ = 2;
+  std::uint32_t steal_base_ = 4;
+  std::uint32_t steal_pct_ = 20;
+  // 试验：守卫 suspect 修复走软区域（CHAOS_GUARD_SOFT=1 启用）
+  bool guard_soft_ = false;
+  std::uint32_t guard_soft_base_ = 4;
+  std::uint32_t guard_soft_pct_ = 20;
+  std::vector<std::uint16_t> owner_;
+  std::vector<std::uint16_t> x_of_, y_of_;
 };
 
 // ===========================================================================
@@ -2670,6 +3006,10 @@ RunResult run_case(const EvalArgs& args, const std::string& scheduler_name,
     paint_slots = std::max<std::uint32_t>(1, args.paint_slots);
     repair_slots = 0;
     sonar_slots = 0;
+  } else if (scenario == "collapse") {
+    paint_slots = args.collapse_paint_slots;
+    repair_slots = args.collapse_repair_slots;
+    sonar_slots = args.collapse_sonar_slots;
   }
   out.paint_slots = paint_slots;
   out.repair_slots = repair_slots;
@@ -2782,6 +3122,10 @@ RunResult run_case(const EvalArgs& args, const std::string& scheduler_name,
     scheduler = std::make_unique<ChaosGuardScheduler>(deps, false);
   else if (scheduler_name == "chaos-guard-p02")
     scheduler = std::make_unique<ChaosGuardScheduler>(deps, true);
+  else if (scheduler_name == "chaos-guard-v3")
+    scheduler = std::make_unique<ChaosGuardScheduler>(deps, true, true);
+  else if (scheduler_name == "chaos-guard-v4")
+    scheduler = std::make_unique<ChaosGuardScheduler>(deps, true, true, true);
   else
     scheduler = std::make_unique<NewSch1122>(deps);
   scheduler->prepare();
@@ -2843,12 +3187,15 @@ RunResult run_case(const EvalArgs& args, const std::string& scheduler_name,
   // ---- 阶段 2：竞争者覆盖 ----
   std::vector<double> burst_recovery_sim_us;
   std::size_t burst_unrecovered = 0;
+  const bool burst_like = scenario == "burst" || scenario == "hotspot" ||
+                          scenario == "wipe" || scenario == "collapse";
   if (scenario != "fill" && out.completed) {
     server.begin_window();
     const double window_t0 = server.sim_now_us();
     const double window_limit_us =
-        static_cast<double>(scenario == "burst" ? args.burst_ms : args.attack_ms) *
-        1000.0;
+        static_cast<double>(scenario == "collapse" ? args.collapse_ms
+                            : burst_like ? args.burst_ms
+                                         : args.attack_ms) * 1000.0;
     std::mt19937_64 rng(args.seed);
     const std::vector<std::uint32_t>& pool = target.known_idx;
 
@@ -2870,19 +3217,69 @@ RunResult run_case(const EvalArgs& args, const std::string& scheduler_name,
           ++guard;
         }
       }
-    } else { // burst
+    } else { // burst / hotspot / wipe：定时事件，统计恢复时间直到全图重新正确
+      const double window_end = window_t0 + window_limit_us;
+      // hotspot/wipe 留最后 15% 窗口收尾，避免恰好在窗口末触发事件让未恢复
+      // 计数固定 +1；burst 保持原口径（与历史数据一致）。
+      const double event_end =
+          scenario == "burst" ? window_end
+                              : window_t0 + window_limit_us * 0.85;
       double next_burst =
           window_t0 + static_cast<double>(args.burst_period_ms) * 1000.0;
       std::vector<double> pending_bursts;
+      if (scenario == "collapse") {
+        // 重创：窗口一开始一次性静默覆盖 collapse_frac 比例的 known 像素，
+        // 之后不再注入，测量全图重新正确的恢复时间（走 burst_* 字段）。
+        std::vector<std::uint32_t> shuffled = pool;
+        std::shuffle(shuffled.begin(), shuffled.end(), rng);
+        const std::size_t k = std::min<std::size_t>(
+            static_cast<std::size_t>(std::llround(
+                args.collapse_frac * static_cast<double>(shuffled.size()))),
+            shuffled.size());
+        for (std::size_t i = 0; i < k; ++i) server.corrupt(shuffled[i]);
+        pending_bursts.push_back(window_t0);
+      }
       while (server.sim_now_us() - window_t0 < window_limit_us) {
         step_once();
         const double now = server.sim_now_us();
-        if (now >= next_burst) {
-          std::vector<std::uint32_t> shuffled = pool;
-          std::shuffle(shuffled.begin(), shuffled.end(), rng);
-          const std::size_t k = std::min<std::size_t>(
-              args.burst_size, shuffled.size());
-          for (std::size_t i = 0; i < k; ++i) server.corrupt(shuffled[i]);
+        if (scenario != "collapse" && now >= next_burst &&
+            next_burst <= event_end) {
+          if (scenario == "burst") {
+            std::vector<std::uint32_t> shuffled = pool;
+            std::shuffle(shuffled.begin(), shuffled.end(), rng);
+            const std::size_t k = std::min<std::size_t>(
+                args.burst_size, shuffled.size());
+            for (std::size_t i = 0; i < k; ++i) server.corrupt(shuffled[i]);
+          } else if (scenario == "hotspot") {
+            // 局部方块：随机选一个 known 像素作中心，覆盖 side×side 方块内
+            // 所有 known 像素（贴边自动裁剪），模拟竞争者集中涂改一块区域。
+            const std::uint32_t center = pool[rng() % pool.size()];
+            const int cx = static_cast<int>(center % target.W);
+            const int cy = static_cast<int>(center / target.W);
+            const int side = static_cast<int>(args.hotspot_side);
+            const int x0 = std::max(0, cx - side / 2);
+            const int y0 = std::max(0, cy - side / 2);
+            const int x1 = std::min(static_cast<int>(target.W) - 1, x0 + side - 1);
+            const int y1 = std::min(static_cast<int>(target.H) - 1, y0 + side - 1);
+            for (int y = y0; y <= y1; ++y) {
+              for (int x = x0; x <= x1; ++x) {
+                const std::uint32_t idx =
+                    static_cast<std::uint32_t>(y) * target.W +
+                    static_cast<std::uint32_t>(x);
+                if (idx < target.known.size() && target.known[idx])
+                  server.corrupt(idx);
+              }
+            }
+          } else { // wipe：一次性覆盖 frac × known 像素（随机散布）
+            std::vector<std::uint32_t> shuffled = pool;
+            std::shuffle(shuffled.begin(), shuffled.end(), rng);
+            const std::size_t k = std::min<std::size_t>(
+                static_cast<std::size_t>(
+                    std::llround(args.wipe_frac *
+                                 static_cast<double>(shuffled.size()))),
+                shuffled.size());
+            for (std::size_t i = 0; i < k; ++i) server.corrupt(shuffled[i]);
+          }
           pending_bursts.push_back(now);
           next_burst += static_cast<double>(args.burst_period_ms) * 1000.0;
           if (next_burst < now)
@@ -2947,8 +3344,9 @@ RunResult run_case(const EvalArgs& args, const std::string& scheduler_name,
     out.dirty_max = w.max_dirty;
     out.dirty_end = w.final_dirty;
     const double window_limit_us =
-        static_cast<double>(scenario == "burst" ? args.burst_ms : args.attack_ms) *
-        1000.0;
+        static_cast<double>(scenario == "collapse" ? args.collapse_ms
+                            : burst_like ? args.burst_ms
+                                         : args.attack_ms) * 1000.0;
     const double window_dur_us = out.completed ? window_limit_us : 0.0;
     out.dirty_avg = window_dur_us > 0
                         ? w.dirty_area_sim_us / window_dur_us
@@ -2988,11 +3386,22 @@ void usage(const char* program) {
       "usage: %s [options]\n"
       "  --scheduler <name|all>                 调度器：classic / newsch1122 / ref-py /\n"
       "                                         ref-go / full-go / chaos-guard /\n"
-      "                                         chaos-guard-p02 / naive\n"
+      "                                         chaos-guard-p02 / chaos-guard-v3 /\n"
+      "                                         chaos-guard-v4 / naive\n"
       "                                         （chaos-guard = 阈值恢复 v1，30s 新鲜窗口；\n"
       "                                         chaos-guard-p02 = P0-2 Belief/attempted/duty；\n"
+      "                                         chaos-guard-v3 = 动态软区域 + 尾部匹配；\n"
+      "                                         chaos-guard-v4 = v3 + 守卫修复也走软区域；\n"
       "                                         ref-* / full-go / naive 为测评对照；默认 all）\n"
-      "  --scenarios <fill,attack,burst|all>    场景（默认 all）\n"
+      "  --scenarios <list|all>                 场景：fill,attack,burst,hotspot,wipe,"
+      "collapse\n"
+      "                                         （默认 fill,attack,burst；all 含 6 个；\n"
+      "                                         collapse=开局一次性大面积重创后测恢复）\n"
+      "  --preset <hard>                        高区分度硬配置：48x36、槽位 24/32/8、\n"
+      "                                         corrupt=25、attack 60s、事件窗口 70s、\n"
+      "                                         周期 15s、burst=30px、hotspot=10x10、\n"
+      "                                         wipe=6%%、collapse=45%% + 槽位 8/8/4 + 120s 窗口；\n"
+      "                                         scenarios=fill,attack,hotspot,collapse,burst\n"
       "  --width N --height N                   合成目标尺寸（默认 32x24）\n"
       "  --image <file>                         用图片作目标（覆盖合成目标）\n"
       "  --paint-slots N --repair-slots N --sonar-slots N\n"
@@ -3001,8 +3410,15 @@ void usage(const char* program) {
       "  --fill-limit-ms N                      铺满阶段上限（等效 ms，默认 180000）\n"
       "  --attack-ms N                          持续覆盖窗口（等效 ms，默认 60000）\n"
       "  --burst-ms N                           爆发场景窗口（等效 ms，默认 60000）\n"
+      "  --collapse-ms N                        collapse 重创恢复窗口（默认 120000）\n"
       "  --corrupt-rate N                       持续覆盖速率（像素/等效秒，默认 10）\n"
-      "  --burst-period-ms N --burst-size N     爆发周期/规模（默认 20000ms / 30px）\n"
+      "  --burst-period-ms N --burst-size N     事件周期/规模（默认 20000ms / 30px；\n"
+      "                                         burst/hotspot/wipe 共用周期窗口）\n"
+      "  --hotspot-side N                       hotspot 局部方块边长（默认 10）\n"
+      "  --wipe-frac F                          wipe 每次覆盖的 known 比例（默认 0.25）\n"
+      "  --collapse-frac F                      collapse 一次性重创覆盖比例（默认 0.45）\n"
+      "  --collapse-slots P/R/S                 collapse 场景槽位（默认 8/8/4，\n"
+      "                                         重创后基础设施受限；其它场景按总槽位）\n"
       "  --seed N                               随机种子（默认 20261217）\n"
       "  --paint-ms N --repair-ms N --sonar-ms N 调度循环间隔（等效 ms，默认 250/500/800）\n"
       "  --repair-verify-ms N                   stale 校验窗口（等效 ms，默认 60000）\n"
@@ -3108,11 +3524,22 @@ int main(int argc, char** argv) {
                  name == "chaosguard-p02" || name == "chaosGuardP02" ||
                  name == "chaos-guard-v2")
           name = "chaos-guard-p02";
+        else if (name == "chaos-guard-v3" || name == "chaosGuard-v3" ||
+                 name == "chaosguard-v3" || name == "chaosGuardV3" ||
+                 name == "chaos-guard-soft" || name == "chaosGuard-soft" ||
+                 name == "chaos-guard-softmatch")
+          name = "chaos-guard-v3";
+        else if (name == "chaos-guard-v4" || name == "chaosGuard-v4" ||
+                 name == "chaosguard-v4" || name == "chaosGuardV4" ||
+                 name == "chaos-guard-guardsoft" ||
+                 name == "chaosGuard-guardsoft")
+          name = "chaos-guard-v4";
         args.schedulers.push_back(name);
       };
       if (value == "all") {
         args.schedulers = {"classic", "newsch1122", "ref-py", "ref-go", "full-go",
-                           "chaos-guard", "chaos-guard-p02", "naive"};
+                           "chaos-guard", "chaos-guard-p02", "chaos-guard-v3",
+                           "chaos-guard-v4", "naive"};
       } else if (value == "classic" || value == "newsch1122" ||
                  value == "new_sch1122" || value == "naive" ||
                  value == "ref-py" || value == "ref-go" ||
@@ -3120,7 +3547,15 @@ int main(int argc, char** argv) {
                  value == "chaosGuard" || value == "chaosguard" ||
                  value == "chaos-guard-p02" || value == "chaosGuard-p02" ||
                  value == "chaosguard-p02" || value == "chaosGuardP02" ||
-                 value == "chaos-guard-v2" || value == "singlepool") {
+                 value == "chaos-guard-v2" || value == "chaos-guard-v3" ||
+                 value == "chaosGuard-v3" || value == "chaosguard-v3" ||
+                 value == "chaosGuardV3" || value == "chaos-guard-soft" ||
+                 value == "chaosGuard-soft" || value == "chaos-guard-softmatch" ||
+                 value == "chaos-guard-v4" || value == "chaosGuard-v4" ||
+                 value == "chaosguard-v4" || value == "chaosGuardV4" ||
+                 value == "chaos-guard-guardsoft" ||
+                 value == "chaosGuard-guardsoft" ||
+                 value == "singlepool") {
         add_one(value);
       } else {
         std::fprintf(stderr, "unknown scheduler: %s\n", value.c_str());
@@ -3129,17 +3564,66 @@ int main(int argc, char** argv) {
     } else if (!std::strcmp(arg, "--scenarios")) {
       const std::string value = need(arg);
       if (value == "all") {
-        args.scenarios = {"fill", "attack", "burst"};
+        args.scenarios = {"fill", "attack", "burst", "hotspot", "wipe",
+                          "collapse"};
       } else {
         args.scenarios.clear();
         for (const std::string& part : split_list(value)) {
-          if (part != "fill" && part != "attack" && part != "burst") {
+          if (part != "fill" && part != "attack" && part != "burst" &&
+              part != "hotspot" && part != "wipe" && part != "collapse") {
             std::fprintf(stderr, "unknown scenario: %s\n", part.c_str());
             return 2;
           }
           args.scenarios.push_back(part);
         }
         if (args.scenarios.empty()) return 2;
+      }
+    } else if (!std::strcmp(arg, "--hotspot-side")) {
+      if (!parse_u32(need(arg), args.hotspot_side)) return 2;
+      if (args.hotspot_side < 1) args.hotspot_side = 1;
+    } else if (!std::strcmp(arg, "--wipe-frac")) {
+      if (!parse_double(need(arg), args.wipe_frac)) return 2;
+      if (args.wipe_frac < 0.0) args.wipe_frac = 0.0;
+      if (args.wipe_frac > 1.0) args.wipe_frac = 1.0;
+    } else if (!std::strcmp(arg, "--collapse-frac")) {
+      if (!parse_double(need(arg), args.collapse_frac)) return 2;
+      if (args.collapse_frac < 0.0) args.collapse_frac = 0.0;
+      if (args.collapse_frac > 1.0) args.collapse_frac = 1.0;
+    } else if (!std::strcmp(arg, "--collapse-slots")) {
+      unsigned p = 0, r = 0, so = 0;
+      const char* text = need(arg);
+      if (std::sscanf(text, "%u/%u/%u", &p, &r, &so) != 3) {
+        std::fprintf(stderr, "--collapse-slots expects P/R/S\n");
+        return 2;
+      }
+      args.collapse_paint_slots = p;
+      args.collapse_repair_slots = r;
+      args.collapse_sonar_slots = so;
+    } else if (!std::strcmp(arg, "--preset")) {
+      const std::string value = need(arg);
+      if (value == "hard") {
+        args.width = 48;
+        args.height = 36;
+        args.paint_slots = 24;
+        args.repair_slots = 32;
+        args.sonar_slots = 8;
+        args.corrupt_rate = 25.0;
+        args.attack_ms = 60000;
+        args.burst_ms = 70000;
+        args.burst_size = 30;
+        args.burst_period_ms = 15000;
+        args.hotspot_side = 10;
+        args.wipe_frac = 0.06;
+        args.collapse_frac = 0.45;
+        args.collapse_ms = 120000;
+        args.collapse_paint_slots = 8;
+        args.collapse_repair_slots = 8;
+        args.collapse_sonar_slots = 4;
+        args.fill_limit_ms = 240000;
+        args.scenarios = {"fill", "attack", "hotspot", "collapse", "burst"};
+      } else {
+        std::fprintf(stderr, "unknown preset: %s\n", value.c_str());
+        return 2;
       }
     } else if (!std::strcmp(arg, "--width")) {
       if (!parse_u32(need(arg), args.width)) return 2;
@@ -3161,6 +3645,8 @@ int main(int argc, char** argv) {
       if (!parse_u64(need(arg), args.attack_ms)) return 2;
     } else if (!std::strcmp(arg, "--burst-ms")) {
       if (!parse_u64(need(arg), args.burst_ms)) return 2;
+    } else if (!std::strcmp(arg, "--collapse-ms")) {
+      if (!parse_u64(need(arg), args.collapse_ms)) return 2;
     } else if (!std::strcmp(arg, "--corrupt-rate")) {
       if (!parse_double(need(arg), args.corrupt_rate)) return 2;
     } else if (!std::strcmp(arg, "--burst-period-ms")) {
@@ -3228,14 +3714,18 @@ int main(int argc, char** argv) {
   if (args.scenarios.end() !=
           std::find(args.scenarios.begin(), args.scenarios.end(), "attack") ||
       args.scenarios.end() !=
-          std::find(args.scenarios.begin(), args.scenarios.end(), "burst")) {
+          std::find(args.scenarios.begin(), args.scenarios.end(), "burst") ||
+      args.scenarios.end() !=
+          std::find(args.scenarios.begin(), args.scenarios.end(), "collapse")) {
     std::printf(
         "attack: corrupt_rate=%.1f px/equiv-s  burst=%u px every %llums  "
-        "windows attack=%llums burst=%llums\n",
+        "collapse=%.0f%% once  windows attack=%llums burst=%llums collapse=%llums\n",
         args.corrupt_rate, args.burst_size,
         static_cast<unsigned long long>(args.burst_period_ms),
+        args.collapse_frac * 100.0,
         static_cast<unsigned long long>(args.attack_ms),
-        static_cast<unsigned long long>(args.burst_ms));
+        static_cast<unsigned long long>(args.burst_ms),
+        static_cast<unsigned long long>(args.collapse_ms));
   }
   std::printf(
       "times are equivalent ms (production scale); fill/repair latencies "

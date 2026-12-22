@@ -1,23 +1,27 @@
-# 交接摘要（2026-12-20，开新会话用）
+# 交接摘要（2026-12-21，开新会话用）
 
 > 本文件 + `AGENTS.md` + `docs/ONBOARDING.md` 是入口；不凭记忆猜代码。
 > 本轮完成状态、评测口径与遗留项以此为准；最新提交哈希看 `git log -1`。
 
 ## 0. 一分钟状态
 
-- 仓库：`HDS-Sgt/LGS-Paintboard-2027-C-client`，分支 `main`，remote `origin`（HTTPS）。2026-12-20 改动（P0-2/版本化榜单）**尚未提交**；历史提交 `2ff807b` 已推送（以 `git log -1` / `git status` 为准）。
-- 工作区数据：`docs/scheduler-eval/` 改为**版本目录**——`v1/` 保留 2026-12-19 的 7 策略基线（不覆盖），`v2/` 为 2026-12-20 的 8 策略快照（新增 `chaos-guard-p02`）。`scheduler_leaderboard.html` 已入库；编译产物 `./main`、`./fake-server`、`./scheduler-eval`、测试二进制仍忽略。
-- 调度器：生产默认 `NewSch1122`；`ClassicScheduler` 可 `--scheduler classic` 切回；测评侧 8 个策略 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / naive`。
-- 最新排行榜（v2，维护导向权重，3 seeds，`docs/scheduler-eval/v2/seed_*.csv`，8 候选）：
-  1. `ref-py` 61.7 ± 2.2
-  2. `ref-go` 60.8 ± 5.0
-  3. `full-go` 60.8 ± 1.5（attack 71.3，全场最高）
-  4. `chaos-guard` (v1) 59.9 ± 2.3
-  5. `chaos-guard-p02` (v2) 59.6 ± 2.0
-  6. `newsch1122` 15.6 ± 0.7
-  7. `classic` 7.1 ± 0.3
-  8. `naive` 1.8 ± 0.0
-- 排行榜新增「版本记录」：`--history-dir docs/scheduler-eval` 会把每个版本目录算一栏（v1/v2）；P0-2 评估见 `docs/scheduler-eval/README.md` 与 `docs/scheduler-benchmark.md` §6。
+- 仓库：`HDS-Sgt/LGS-Paintboard-2027-C-client`，分支 `main`，remote `origin`（HTTPS）。2026-12-21 的 v3 + 硬配置（含 collapse 120s / 10-35-20-20-15 权重）改动**尚未提交**；历史提交 `38567fe` 已推送（P0-2 + 版本化榜单）。
+- 工作区数据：`docs/scheduler-eval/` 为**版本目录 + 硬配置套件**——`v1/` 7 策略基线、`v2/` 8 策略（P0-2）、`v3/` 9 策略（+ `chaos-guard-v3`）、`hard/` 硬配置 5 场景 × 9 策略、`hard-v4/` 硬配置 5 场景 × 10 策略（+ `chaos-guard-v4`，v3 口径基线保留在 `hard/`）（`fill/attack/hotspot/collapse/burst`，48×36，常规 24/32/8、collapse 8/8/4 + 120s 窗口）。`scheduler_leaderboard.html`、`scheduler_leaderboard_hard.html`、`scheduler_leaderboard_hard_v4.html` 已入库；编译产物仍忽略。
+- 调度器：生产默认 `NewSch1122`；测评侧 10 个策略 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。
+- 默认三场景排行榜（v3，fill 10/attack 65/burst 25，3 seeds）：`ref-py` 62.1±2.6 / `chaos-guard` 61.0±3.0 / `full-go` 60.9±0.5 / `chaos-guard-v3` 60.9±2.1 / `ref-go` 60.8±3.7 / `chaos-guard-p02` 57.4±2.9 / `newsch1122` 14.8 / `classic` 6.6 / `naive` 1.8（top5 挤在 1.3 分内）。
+- **新增硬配置高区分度测试（collapse 120s + 10/35/20/20/15 权重，2026-12-22 补到 7 seeds：20261217–20261223）**：
+  1. `ref-go` 67.3 ± 1.3（attack 65.7 / hotspot 74.5 / burst 64.7 均第一）
+  2. `ref-py` 66.9 ± 1.8（fill 67.2 第一）
+  3. `chaos-guard` (v1) 65.6 ± 1.3
+  4. `chaos-guard-p02` 65.4 ± 1.2
+  5. `chaos-guard-v3` 65.1 ± 1.7（collapse 74.1）
+  6. `full-go` 54.1 ± 1.6（attack 74.5 并列第一，但 fill 27.4 / hotspot 38.4 / collapse 46.1 拖累）
+  7. `newsch1122` 9.9 ± 0.1
+  8. `classic` 5.6 ± 0.1
+  9. `naive` 0.3 ± 0.0
+  权重 fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%；collapse 槽位 8/8/4 + 120s 窗口使 `legal≈35%` 触发 `chaos-guard` RECOVER（恢复 v1 57.4 / p02 57.1 / v3 58.1 / ref-py 63.3 / ref-go 65.5 / full-go 76.8 s，6 家 7/7 全部完成）。7 seeds top5 平均 CI 1.44、top5 内部非重叠 0/10，bootstrap #1 ref-go 62% / ref-py 28%、top3 ref-go 99% / ref-py 91% / v1 53%，留一场景 top1 4/5 为 ref-go（去 attack→ref-py）。**3 seeds 曾出现 p02 65.3 #1、ref-go 64.6 #4 的翻转，扩到 7 seeds 后回到 ref-go/ref-py 前二，chaos 三兄弟 65.1–65.6 同档**。详见 `docs/scheduler-eval/hard/README.md`。
+- 排行榜「版本记录」：`--history-dir docs/scheduler-eval` 会把 v1/v2/v3 各算一栏；硬配置独立页面不混入版本记录（`discover_versions` 跳过 `hard` 与 `hard-*`）。
+- **v4 新增（2026-12-22）：`chaos-guard-v4` 硬配置 7 seeds 登顶**：把守卫 `step_guard` 的 suspect 修复选点也接入软区域代价（v3 的软区域只覆盖 fill/recover，而 attack 35% 权重落在未优化的守卫路径）。`hard-v4/` 10 策略结果：**v4 68.9 ± 0.8 #1** > v3 65.3 ± 1.2 > v1 65.2 ± 1.3 > ref-go 64.7 ± 1.7 > p02 64.0 ± 0.8 > ref-py 63.1 ± 2.0 > full-go 50.6 ± 1.2 > newsch1122 1.8 > classic 0.8 > naive 0.2；bootstrap **#1 = v4 100%**、留一场景 top1 **5/5 全为 v4**；原始指标 attack repair_mean 7351 / p95 21165 优于 ref-go 7851 / 23929（**首个在 attack 原始修复延迟上低于 ref 系的 chaos 变体**），fill 与 collapse 逐位不变。⚠️ ref-go 在 `hard/` 是 67.3、在 `hard-v4/` 是 64.7，这是稳健 Z 的组内相对效应（加入更强的 v4 后中位数上移），**不是 ref-go 变差**；跨目录比较请用原始指标。详见 `docs/scheduler-eval/hard-v4/README.md`。
 
 ## 0.5 下一个人先做（5 分钟）
 
@@ -38,9 +42,12 @@ done
 make test-fake-server
 
 # 重新生成排行榜（最新版本 + 版本记录；输入已入库）
-python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v2/seed_*.csv \
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v3/seed_*.csv \
   --history-dir docs/scheduler-eval \
   --html scheduler_leaderboard.html --width 32 --height 24
+
+# 硬配置高区分度测试（3 seeds × 9 调度器 × 5 场景，并行 4 进程，约 4 分钟）
+python3 tools/run_hard_suite.py --jobs 4
 ```
 
 `make -q` 无输出且 rc=0 表示二进制最新；mtime 异常先 `make fix-mtime`。
@@ -69,24 +76,31 @@ python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v2/seed_*.csv \
 9. **维护导向权重**：综合指数 fill 10% / attack 65% / burst 25%；`attack` 维度覆盖：恢复率 3.0、修复均值/p95 各 1.5、修复产出 0.4、覆盖 0.3，通用维度降为吞吐 0.4 / 冷却 0.1 / 空转 0.3 / 局部性 0.2。
 10. **chaos-guard（chaosGuard）正式固化**：本仓库新增单池阈值恢复策略（`testfiles/scheduler_eval.cpp`，`--scheduler chaos-guard`/`chaosGuard`，`all` 列表包含）；已重跑 3 seeds、更新 `docs/scheduler-eval/`、`scheduler_leaderboard.html`、`README.md`、`docs/scheduler-benchmark.md`、`testfiles/README.md`、`tools/*` 显示名/配色/方法说明；`scheduler_leaderboard.html` 取消忽略并入库。
 11. **文档**：重写 `AGENTS.md` 与 `HANDOFF.md` 为当前状态；保留协议/连接/调度不变量与操作注意事项。
+14. **硬配置高区分度测试 + P0-2 RECOVER 空转修复（2026-12-20）**：`scheduler-eval` 新增 `--preset hard`（48×36、24/32/8、corrupt 25、attack 60s、事件窗口 70s/周期 15s、burst 30、hotspot 10×10）、场景 `hotspot`/`wipe`、`--hotspot-side`/`--wipe-frac`；`tools/scheduler_leaderboard.py` 支持 `--suite hard`（fill 10/attack 45/hotspot 30/burst 15，0–100）与 hotspot 列；`tools/scheduler_report.py` 补 hotspot/wipe 维度；新增 `tools/run_hard_suite.py` 并行跑 3 seeds 并写 `docs/scheduler-eval/hard/` + `scheduler_leaderboard_hard.html`。发现并修复 `chaos-guard-p02/v3` 在 fill > 30s 新鲜窗口的大画布（64×48）进入 RECOVER 后因 `bad_` 不含过期正确像素而永久空转：`refresh_belief` 把过期正确像素也放入 `bad_` 重新观测。硬配置结果 ref-go 68.6±0.5 > v3 64.8 > v1 64.5±3.6 > p02 63.2 > ref-py 62.9±3.9 > full-go 55.7±0.8 > newsch1122 10.8 > classic 5.3 > naive 0.3。
+13. **v3 动态软区域 + 尾部匹配（2026-12-20）**：`chaos-guard-v3` 在 p02 上加入动态 Voronoi 归属（每 `c0/5` 按当前位置重算，软代价本区 `d` / 跨区 `d+4+d/5`，跨区上限 S/周期）+ 尾部全局贪心匹配（剩余候选 ≤2×槽位）；`docs/scheduler-eval/v3/` 3 seeds × 9 策略；默认三场景与 v2 基本等价（fill 53.92s vs 53.94s、cr90 ok/s 33.74 vs 33.75），综合分 60.9 vs 57.4 在 CI 内；`scheduler_leaderboard.html`（含 v1/v2/v3 版本记录）、README/AGENTS/benchmark/docs/scheduler-eval 同步。
 12. **P0-2 状态模型 + 版本化榜单（2026-12-20）**：`chaos-guard-p02` 落 `Belief(color,tick)`（只接受 `tick>=belTick`）、OK 乐观写入、`attempted`、duty 衰减判丢（2min 半衰 / bad≥5s / ratio 0.5，按 `c0` 等效秒）；阈值合法率改为 Belief + 30s 新鲜度（纯 Belief 在 cr90 下因未见覆盖而合法率虚高、60% 阈值不触发，评估时发现并修正）。`docs/scheduler-eval/` 按 `v1/`、`v2/` 留档，`scheduler_leaderboard.py` 新增 `--history-dir` 输出每版本一栏「版本记录」；`tools/scheduler_report.py` 配色、`DISPLAY_NAME`、README/AGENTS/benchmark/SCHEDULER-EVAL README 同步。
+15. **collapse 重创场景 + 最终权重 10/35/20/20/15（2026-12-21）**：`scheduler-eval` 新增 `collapse` 场景（开局一次性静默覆盖 `--collapse-frac` 默认 0.45 的 known 像素，槽位 `--collapse-slots` 默认 8/8/4，窗口 `--collapse-ms` 默认 120000，复用 `burst_*` 字段；`all` 含 6 场景）；`--preset hard` 改为 `fill,attack,hotspot,collapse,burst`；`scheduler_report.py` 新增 collapse 维度与聚合修复（`burst_*` 只统计 `burst_n>0`、`repair_*` 只统计 `repair_n>0`）；`scheduler_leaderboard.py --suite hard` 最终权重 fill 10%/attack 35%/hotspot 20%/collapse 20%/burst 15%（120s 窗口让 6 家可恢复策略 3/3 全部完成；top6 平均 CI 1.30、CI 非重叠 9/15、bootstrap #1 ref-go 63%/v1 37%、top3 锁定 ref-go/v3/v1）；`discover_versions` 跳过 `hard/`；重跑 3 seeds 新榜 ref-go 67.2±1.3 > v3 66.9±0.6 > v1 66.9±1.6 > ref-py 64.4±1.8 > p02 63.4±0.8 > full-go 52.3±1.8 > newsch1122 10.0 > classic 5.3 > naive 0.3；文档同步。
+16. **2026-12-22 重测硬配置全套**：回退 fill Hilbert/陈旧度巡逻等试验后，重跑 `run_hard_suite.py --seeds 20261217,20261218,20261219` 并重生成 `docs/scheduler-eval/hard/seed_*.csv`、`scheduler_leaderboard_hard.html` 与各文档；结果 p02 65.3 > v1 65.0 ≈ v3 65.0 > ref-go 64.6 > ref-py 64.2 > full-go 55.2（与上一轮 ref-go 67.2 #1 翻转，3 seeds 噪声大，top6 平均 CI 1.74、CI 非重叠 5/15）。
+17. **2026-12-22 硬配置补到 7 seeds（20261217–20261223）**：重跑 63 个任务（9 策略 × 7 seeds × 5 场景，约 9.5 分钟），重生成 `docs/scheduler-eval/hard/seed_*.csv`、`scheduler_leaderboard_hard.html`；结果 ref-go 67.3±1.3 > ref-py 66.9±1.8 > chaos-guard 65.6±1.3 > p02 65.4±1.2 > v3 65.1±1.7 > full-go 54.1±1.6；top5 平均 CI 1.44、内部非重叠 0/10，bootstrap #1 ref-go 62% / ref-py 28%、top3 ref-go 99% / ref-py 91%；说明 3 seeds 的 p02 #1 是噪声，7 seeds 下 ref-go/ref-py 明显占优、chaos 三兄弟同档且 collapse 仍最强。文档同步。
+18. **v4 守卫软区域（2026-12-22）**：诊断出 v3 的软区域只覆盖 `step_fill`/`step_recover`，守卫 `step_guard` 仍是 v1 的「每槽纯最近 suspect」，而 attack 35% 权重正落在该路径；7 seeds 归因排除「卡冷却」（守卫窗口内 ops 1568 vs ref 1582、`cooling=0`），确认是移动代价（hop 5.65 vs ref-py 5.15）。新增 `chaos-guard-v4`（别名 `chaosGuard-v4` / `chaosguard-v4` / `chaosGuardV4` / `chaos-guard-guardsoft`）：守卫 suspect 修复也走软区域代价，复用 `soft_select_and_submit`（`use_tail=false`），`fill`/`recover` 与 v3 逐位一致；`CHAOS_GUARD_SOFT=1/0` 可在任意 chaos 变体强制开/关，`CHAOS_GUARD_SOFT_BASE/PCT` 调跨区惩罚。`soft_select_and_submit` 改为返回提交数、跨区代价参数化（不影响 v3 行为）。`discover_versions` 扩展为跳过 `hard` 与 `hard-*`；`run_hard_suite.py` 纳入 v4；leaderboard/report 补显示名与配色。新增 `docs/scheduler-eval/hard-v4/`（10 策略 × 7 seeds × 5 场景，70 任务约 10 分钟）与 `scheduler_leaderboard_hard_v4.html`：**v4 68.9±0.8 #1** > v3 65.3±1.2 > v1 65.2±1.3 > ref-go 64.7±1.7 > p02 64.0±0.8 > ref-py 63.1±2.0 > full-go 50.6±1.2；bootstrap #1 v4 100%、留一场景 top1 5/5 全为 v4；原始指标 attack repair_mean 7351 / p95 21165 优于 ref-go 7851 / 23929，fill/collapse 逐位不变。`hard/`（v3 口径）保留为对照基线。
 
 ## 3. 最新评测结果（v2，3 seeds，32×24，槽位 16/20/4，维护导向）
 
 | 排名 | 调度器 | 综合 ±95%CI | fill | attack | burst |
 |---|---|---:|---:|---:|---:|
-| 1 | ref-py | 61.7 ± 2.2 | 67.1 | 64.5 | 52.4 |
-| 2 | ref-go | 60.8 ± 5.0 | 64.2 | 63.7 | 51.9 |
-| 3 | full-go | 60.8 ± 1.5 | 33.5 | 71.3 | 44.6 |
-| 4 | chaos-guard（v1） | 59.9 ± 2.3 | 60.2 | 64.1 | 48.7 |
-| 5 | chaos-guard-p02（v2） | 59.6 ± 2.0 | 60.1 | 64.7 | 46.2 |
-| 6 | newsch1122 | 15.6 ± 0.7 | 66.9 | 13.3 | 1.2 |
-| 7 | classic | 7.1 ± 0.3 | 47.0 | 3.2 | 1.2 |
-| 8 | naive | 1.8 ± 0.0 | 15.1 | 0.1 | 1.0 |
+| 1 | ref-py | 62.1 ± 2.6 | 67.2 | 66.0 | 49.8 |
+| 2 | chaos-guard（v1） | 61.0 ± 3.0 | 60.1 | 65.3 | 50.4 |
+| 3 | full-go | 60.9 ± 0.5 | 32.8 | 71.6 | 44.4 |
+| 4 | chaos-guard-v3 | 60.9 ± 2.1 | 60.2 | 64.9 | 50.7 |
+| 5 | ref-go | 60.8 ± 3.7 | 64.4 | 64.8 | 48.8 |
+| 6 | chaos-guard-p02（v2） | 57.4 ± 2.9 | 60.2 | 61.7 | 45.2 |
+| 7 | newsch1122 | 14.8 ± 0.2 | 67.1 | 11.9 | 1.2 |
+| 8 | classic | 6.6 ± 0.1 | 46.7 | 2.5 | 1.2 |
+| 9 | naive | 1.8 ± 0.0 | 15.1 | 0.1 | 1.0 |
 
-P0-2 vs v1 原始指标（同批 3 seeds）：fill 53.9s 完全一致（hop 1.31）；attack p95 16.4→16.9s、均值 4.2→4.3s、repair_n 514→524、dirty_avg 42.4→41.8、dirty_end 52→45、noop 38.1→37.1%；burst p95 7.5→7.0s、恢复均值 8.9→10.1s、未恢复均 1。**结论：默认场景评分中性（CI 重叠），末端脏像素略好、p95/burst 均值略差；价值在状态语义正确，不在提分**。高覆盖 cr90（3 seeds）v1/p02：ok/s 33.4 vs 33.8、dirty_end 478 vs 472、p95 28.4 vs 30.7s，两者均正常触发恢复分支。
+v3 vs v2 原始指标（同批 3 seeds）：fill 53.92s vs 53.94s（hop 均 1.31）；attack p95 16.2s vs 16.8s、均值 4.19s vs 4.48s、repair_n 521 vs 515、dirty_avg 42.7 vs 44.0、dirty_end 49 vs 51、noop 38.0% vs 38.5%、hop 4.04 vs 4.01；burst 恢复均值 7.9s vs 9.3s、最大 9.0s vs 10.9s、未恢复均 1。**默认场景基本等价**（差异在 CI/时序抖动内）。cr90 高覆盖（3 seeds）同档：ok/s 33.74 vs 33.75、hop 1.85 vs 1.83、dirty_end 471 vs 465、repair_n 2011 vs 2008、p95 27.9s vs 29.6s。大画布 64×48/40 paint 槽 fill 单 seed：88.58s vs 88.90s（hop 均 1.52）。实现注意：跨区上限最初设 S/4 会让 fill 慢到 55.1s/hop 1.50，改为 S（仅安全阀）后中性。
 
-重要：**组内 median/MAD 归一化随候选集变化**，v1 归档（7 策略）与 v2（8 策略）绝对分不能直接比；跨版本请看原始指标。v1 归档分数为 ref-py 63.6 / full-go 61.8 / ref-go 61.7 / chaos-guard 58.6 / newsch1122 15.1 / classic 7.0 / naive 1.8。
+重要：**组内 median/MAD 归一化随候选集变化**，v1（7 策略）/v2（8 策略）/v3（9 策略）绝对分不能直接比；跨版本请看原始指标。v1：ref-py 63.6 / full-go 61.8 / ref-go 61.7 / chaos-guard 58.6 / newsch1122 15.1 / classic 7.0 / naive 1.8；v2：ref-py 61.7 / ref-go 60.8 / full-go 60.8 / chaos-guard 59.9 / chaos-guard-p02 59.6 / newsch1122 15.6 / classic 7.1 / naive 1.8。
 
 ## 4. 调度器与测评口径要点
 
@@ -94,6 +108,7 @@ P0-2 vs v1 原始指标（同批 3 seeds）：fill 53.9s 完全一致（hop 1.31
 - 测评对照和新增策略只在 `testfiles/scheduler_eval.cpp`，不接入生产 `Engine`/CLI。
 - `chaos-guard` 状态机：初始/恢复全铺满（最近未完成像素）→ 第一遍后全部 sonar+repair（suspect 优先、无 suspect 到声呐密铺中心巡逻）→ 用带 30s 新鲜窗口的声呐快照估算合法像素率（未观测/过期按不合法），`<K_ENTER=0.60` 回恢复、`>K_EXIT=0.65` 回守卫。环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打切换日志。
 - `chaos-guard-p02`：在 v1 上加 `Belief(color,tick)`（`tick>=belTick` 单调接受 + OK 乐观写入）、`attempted`（仅 OK）、duty（2min 半衰、bad≥5s 且 good<0.5×bad 判丢、`c0` 等效秒）；阈值合法率=Belief 正确且 `belTick` 在 30s 新鲜窗口内（unknown/过期/错色算不合法）。`lost_count_` 目前只做状态/调试，未接入修复优先级。
+- `chaos-guard-v3`：在 p02 上把全铺满/恢复选点改为动态软区域（每 `c0/5≈0.2s` 按 bound 槽位当前位置重算全图 Voronoi `owner`，无位置用行序均匀虚拟锚点；本区代价 `d`、跨区 `d+4+d/5`；每归属周期跨区上限 S 仅安全阀）+ 尾部匹配（剩余非 pending 候选 ≤2×槽位时按距离升序贪心匹配，每槽/像素至多一次）。`ready_limit()` 等价于 `ready_for` 并用单调距离过滤；`step_guard` 未改。
 - 默认 attack 场景脏像素远低于 40%，合法率不会跌破 60%，因此 chaos-guard 当前实际是 ref-go 类似的单池守卫轨迹；高覆盖（如 `--corrupt-rate 90`）才会触发恢复分支。
 - 评分/权重固化在 `tools/scheduler_report.py`（`COMMON_DIMS`、`SCENARIO_DIMS`、`SCENARIO_WEIGHT_OVERRIDES`、`LOG_FLOOR`/`Z_CLIP`/`LOGIT_K`）与 `tools/scheduler_leaderboard.py`（`WEIGHTS`、`DISPLAY_NAME`、`PALETTE`）。改权重要同步更新文档和榜单。
 
@@ -112,7 +127,7 @@ P0-2 vs v1 原始指标（同批 3 seeds）：fill 53.9s 完全一致（hop 1.31
 
 - 协议/网络：`src/protocol/wire.cpp`、`src/net/{transport,work_connection,public_client}.cpp`、`src/board/board.cpp`、`src/app/engine.cpp`、`websock.hpp`。
 - 调度：`src/scheduler/new_sch1122.cpp`、`classic_scheduler.cpp`、`sonar_tiling.cpp`、`target_builder.cpp`、`result_handler.cpp`。
-- 测评：`testfiles/scheduler_eval.cpp`（八策略 + 场景 + CSV）、`tools/scheduler_report.py`、`tools/scheduler_leaderboard.py`、`docs/scheduler-eval/`（`v1/`、`v2/`、README.md）、`scheduler_leaderboard.html`、`docs/scheduler-benchmark.md` §6。
+- 测评：`testfiles/scheduler_eval.cpp`（九策略 + fill/attack/burst/hotspot/wipe/collapse + `--preset hard` + CSV）、`tools/scheduler_report.py`、`tools/scheduler_leaderboard.py`（`--suite hard`）、`tools/run_hard_suite.py`、`docs/scheduler-eval/`（`v1/`、`v2/`、`v3/`、`hard/`、README.md）、`scheduler_leaderboard.html`、`scheduler_leaderboard_hard.html`、`docs/scheduler-benchmark.md` §6/§7。
 - fake-server：`fake_server/fake_server.hpp`、`fake_server/main.cpp`、`fake_server/tui.*`、`testfiles/fake_server_test.cpp`。
 - 测试入口：`testfiles/README.md`、`Makefile`；`AGENTS.md` 有完整不变量与协作约定。
 
@@ -121,5 +136,5 @@ P0-2 vs v1 原始指标（同批 3 seeds）：fill 53.9s 完全一致（hop 1.31
 1. `git status --short`、`git log --oneline -3`；确认工作区干净（除被忽略的本地数据/产物）。
 2. `make -q || make -j4`，`make scheduler-eval`；跑 §0.5 的 14 个自测与 `make test-fake-server`。
 3. 读 `AGENTS.md` §3/§4 的不变量与评分口径，再改 `src/scheduler/` 或 `scheduler_eval.cpp`。
-4. 若重跑评测：用 `./scheduler-eval --scheduler all --seed <seed> --csv ...` 跑 3 seeds，写入**新版本目录** `docs/scheduler-eval/v3/`（不覆盖旧版本），再 `python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v3/seed_*.csv --history-dir docs/scheduler-eval --html scheduler_leaderboard.html --width 32 --height 24`，同步 `docs/scheduler-benchmark.md` §6 / `docs/scheduler-eval/README.md` / `README.md`。
+4. 若重跑评测：用 `./scheduler-eval --scheduler all --seed <seed> --csv ...` 跑 3 seeds，写入**新版本目录** `docs/scheduler-eval/v4/`（不覆盖旧版本），再 `python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v4/seed_*.csv --history-dir docs/scheduler-eval --html scheduler_leaderboard.html --width 32 --height 24`，同步 `docs/scheduler-benchmark.md` §6 / `docs/scheduler-eval/README.md` / `README.md`。
 5. 改完至少跑受影响测试；有 `.protocol/` 时加离线回归；提交前确认不包含 token/凭据。

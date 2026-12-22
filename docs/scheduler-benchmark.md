@@ -316,11 +316,11 @@
 
 ---
 
-## 6. 参考策略同口径实测（2026-12-20，3 seeds 聚合，v2 数据）
+## 6. 参考策略同口径实测（2026-12-20，3 seeds 聚合，v3 数据）
 
-把两个完整 2027 参考实现的调度策略与新增的 `chaos-guard`（v1）/`chaos-guard-p02`（P0-2）放进 `scheduler-eval`（同一客户端栈、同一模拟服务端、同 seed、同 32×24 目标与 16/20/4 槽位），与 `newsch1122` / `classic` / 线性轮询基线 `naive` 同场对比。`zhwapp`（2024 旧 HTTP 脚本）与 `Kaumkly`（2026 线格式、调度未实现）不参与。
+把两个完整 2027 参考实现的调度策略与新增的 `chaos-guard`（v1）/`chaos-guard-p02`（P0-2）/`chaos-guard-v3`（动态软区域+尾部匹配）放进 `scheduler-eval`（同一客户端栈、同一模拟服务端、同 seed、同 32×24 目标与 16/20/4 槽位），与 `newsch1122` / `classic` / 线性轮询基线 `naive` 同场对比。`zhwapp`（2024 旧 HTTP 脚本）与 `Kaumkly`（2026 线格式、调度未实现）不参与。
 
-数据版本：`docs/scheduler-eval/v1/` 保留 2026-12-19 的 7 策略基线（不覆盖）；`docs/scheduler-eval/v2/` 为本次 8 策略快照（新增 `chaos-guard-p02`）。`scheduler_leaderboard.py --history-dir docs/scheduler-eval` 会把每个版本输出为一栏（版本记录）。
+数据版本：`docs/scheduler-eval/v1/` 保留 2026-12-19 的 7 策略基线（不覆盖）；`v2/` 为 8 策略（P0-2）快照；`v3/` 为本次 9 策略快照（新增 `chaos-guard-v3`）。`scheduler_leaderboard.py --history-dir docs/scheduler-eval` 会把每个版本输出为一栏（版本记录）。
 
 移植边界：
 - `ref-py`（concertb）：单池、蛇形切片首遍、密铺声呐巡检、`suspects` 96 格内最近优先修复、附近未冷却则等；未移植乐观冷却、往返蛇形、公共流观察、guard↔paint 大回退。
@@ -328,22 +328,42 @@
 - `full-go`（zzwdsj，完整调度层）：按 `internal/pb/sched.go` 的 Engine 逐条移植——双层目标（前景 Hilbert，背景按到前景的 8 邻距离成环 + block 轮转）、六线 k-means 工作区 + `rebuildAid` 级联协防（深度 ≤3、每区 ≤2、预算 n/3）、瓦片权重 `w=n+2×描边` + `damaged = 错误≥3 且 ≥20%` + `VisualScore = 完成比例 − 受损权重占比`、Belief/`attempted`/duty 衰减、`desiredFGTokens` 0.9→1 前后景交接、受损瓦片权重降序 + `c0+k·d` 拍卖、scout/survey 分支。固定离线目标适配：以 known 众数色作背景、无公共流时用声呐密铺中心巡逻替代观测、`c0/10` 节流重算；caption/选址/尺寸自适应属 Bot 层未迁移。
 - `chaos-guard`（v1）：单池、不预分区；初始/恢复所有槽位按最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 `suspects` 优先，否则静态声呐密铺中心巡逻）；30s 新鲜窗口估算合法像素率，`<60%` 回全铺满、`>65%` 回守卫。
 - `chaos-guard-p02`（v2，P0-2）：在 v1 上换成 zzwdsj 的 Belief（`color,tick`，只接受 `tick>=belTick`，OK 乐观写入）+ `attempted`（仅 OK）+ duty（2min 半衰、`bad>=5s` 且 `good<0.5*bad` 判丢，`c0` 等效秒缩放）。阈值合法率由 Belief + 新鲜度重建（unknown/过期/错色算不合法）；`lost_count_` 已计算但尚未接入修复优先级。
+- `chaos-guard-v3`（v3，软区域+尾匹配）：在 v2 上把全铺满/恢复选点改为动态软区域（每 `c0/5≈0.2s` 等效按各 token 当前位置重算全图 Voronoi 归属 `owner`，本区代价 `d`、跨区 `d+4+d/5`，跨区上限 S/周期仅作安全阀）与尾部匹配（剩余非 pending 候选 ≤2×槽位时按距离升序全局贪心匹配）；守卫 `step_guard` 仍未改。
 - `naive`：行序全局队列按 RoundRobin 语义分槽、正确冷却检查；无修复、无声呐。
 
 综合指数（**维护导向**：fill 10% / attack 65% / burst 25%；**归一化 v2：反对数稳健 Z**；每 seed 独立归一化后取均值，± 为 95% CI）：
 
 | 排名 | 调度器 | 综合 | 首遍铺满 | 持续抗扰 | 突发恢复 |
 |---|---|---:|---:|---:|---:|
-| 1 | ref-py | 61.7 ± 2.2 | 67.1 | 64.5 | 52.4 |
-| 2 | ref-go | 60.8 ± 5.0 | 64.2 | 63.7 | 51.9 |
-| 3 | full-go | 60.8 ± 1.5 | 33.5 | 71.3 | 44.6 |
-| 4 | chaos-guard | 59.9 ± 2.3 | 60.2 | 64.1 | 48.7 |
-| 5 | chaos-guard-p02 | 59.6 ± 2.0 | 60.1 | 64.7 | 46.2 |
-| 6 | newsch1122 | 15.6 ± 0.7 | 66.9 | 13.3 | 1.2 |
-| 7 | classic | 7.1 ± 0.3 | 47.0 | 3.2 | 1.2 |
-| 8 | naive | 1.8 ± 0.0 | 15.1 | 0.1 | 1.0 |
+| 1 | ref-py | 62.1 ± 2.6 | 67.2 | 66.0 | 49.8 |
+| 2 | chaos-guard（v1） | 61.0 ± 3.0 | 60.1 | 65.3 | 50.4 |
+| 3 | full-go | 60.9 ± 0.5 | 32.8 | 71.6 | 44.4 |
+| 4 | chaos-guard-v3 | 60.9 ± 2.1 | 60.2 | 64.9 | 50.7 |
+| 5 | ref-go | 60.8 ± 3.7 | 64.4 | 64.8 | 48.8 |
+| 6 | chaos-guard-p02（v2） | 57.4 ± 2.9 | 60.2 | 61.7 | 45.2 |
+| 7 | newsch1122 | 14.8 ± 0.2 | 67.1 | 11.9 | 1.2 |
+| 8 | classic | 6.6 ± 0.1 | 46.7 | 2.5 | 1.2 |
+| 9 | naive | 1.8 ± 0.0 | 15.1 | 0.1 | 1.0 |
 
-> v1 归档基线（7 策略，旧候选集）见 `docs/scheduler-eval/v1/`，当时为 ref-py 63.6 / full-go 61.8 / ref-go 61.7 / chaos-guard 58.6 / newsch1122 15.1 / classic 7.0 / naive 1.8。**组内 median/MAD 随候选集变化，v1 与 v2 的绝对分不能直接当性能变化**，跨版本看原始指标。
+> 版本归档：v1 基线（7 策略）ref-py 63.6 / full-go 61.8 / ref-go 61.7 / chaos-guard 58.6 / newsch1122 15.1 / classic 7.0 / naive 1.8；v2（8 策略，加 p02）ref-py 61.7 / ref-go 60.8 / full-go 60.8 / chaos-guard 59.9 / chaos-guard-p02 59.6 / newsch1122 15.6 / classic 7.1 / naive 1.8。**组内 median/MAD 随候选集变化，v1/v2/v3 绝对分不能直接当性能变化**，跨版本看原始指标。
+
+### v3 评估：动态软区域 + 尾部匹配（chaos-guard-p02 vs chaos-guard-v3，同批 v3 3 seeds）
+
+| 指标 | chaos-guard-p02 (v2) | chaos-guard-v3 |
+|---|---:|---:|
+| fill 铺满 / t50 / t90 | 53.94s / 25.3s / 47.9s | 53.92s / 25.3s / 47.9s |
+| fill hop / 吞吐 | 1.31 / 14.24 ops/s | 1.31 / 14.24 ops/s |
+| attack 首遍 | 22.8s | 22.8s |
+| attack 修复均值 / p95 / n | 4.48s / 16.8s / 515 | 4.19s / 16.2s / 521 |
+| attack 末端脏像素 / 均值 | 51 / 44.0 | 49 / 42.7 |
+| attack 空转 / hop | 38.5% / 4.01 | 38.0% / 4.04 |
+| burst 恢复均值 / 最大 / 未恢复 | 9.3s / 10.9s / 1 | 7.9s / 9.0s / 1 |
+| 综合指数（v3 榜单） | 57.4 ± 2.9 | 60.9 ± 2.1 |
+
+- **默认场景与 v2 基本等价**（方向略好但主要在 CI/时序抖动内）：32×24 上纯最近贪心已到 hop≈1.31，软区域在均匀铺满时惩罚不生效（`CHAOS_STEAL_BASE`/`PCT` 0~8/0~50% 在无预算限制下结果完全一致），尾部匹配只处理最后 ≤2S 像素。
+- **高覆盖 cr90（3 seeds）同档**：v2 vs v3 = ok/s 33.75 vs 33.74、hop 1.83 vs 1.85、dirty_end 465 vs 471、dirty_avg 415.4 vs 412.5、repair_n 2008 vs 2011、p95 29.6s vs 27.9s。
+- **大画布抽测（64×48 / 40 paint 槽 / fill 单 seed）**：88.90s hop 1.52 vs 88.58s hop 1.52。
+- **实现坑**：最初把每归属周期的跨区上限设为 `S/4`，导致本区最近像素已被 `pending` 占用时被迫等待/绕路，fill 降到 55.1s、hop 1.50；改为 `S`（仅安全阀）后恢复中性。`chaos-guard-v3` 的定位是给后续修复优先级/巡检配额（P1-1/P1-3）提供区域与尾部匹配骨架，而非当前指标的直接提分项。
 
 ### P0-2 评估（chaos-guard v1 vs chaos-guard-p02，同批 v2 3 seeds）
 
@@ -366,5 +386,67 @@
 结论与注意：
 1. **差距首先来自“单池动态 + 全槽位参与”而不是路径**：两个参考策略把 16+20+4 共 40 个槽位都用于首遍与守卫，attack 场景首遍 20.9–21.2s（本仓库固定角色 newsch1122 为 51.8s），之后所有槽位可同时修复，末端脏像素 40–50（newsch1122 302）。`chaos-guard` 同样单池，因此远强于 `newsch1122`；但它没有瓦片权重/协防/视觉评分，attack p95 约 16–17s，弱于 full-go 的 9s。
 2. **full-go 证明的 zzwdsj 特性与代价**：full-go 的 attack p95 8.9–9.0s、脏像素均值 37 全场最好，但 fill 65s（首遍前景→背景交接长尾 + 工作区切换）拖累综合；维护场景权重下它 attack 第一、综合与 ref 系列同档。要把 Hilbert/搬迁/尺寸自适应的收益测出来，需要 >32×24 的目标（当前板最大曼哈顿距离 54 < 其 max_jump 96）。
-3. **chaos-guard / P0-2 当前定位**：v1 偏差处 59.9/59.6，位于 ref 系列与 full-go 附近；提升方向按 `reference.md` 是 P1-1 瓦片权重维护优先级、P1-3 全局最旧声呐中心巡检配额、把 `lost_count_` 接入修复排序；P0-1 生产单池（NewSch1122 接入）是实际客户端的最大收益项。
-4. **版本留档规则**：每个版本一个 `docs/scheduler-eval/<version>/` 目录；新增改进开新目录并重跑全部参评策略（同 seeds）。当前 v2 同时保留 `chaos-guard`（v1）和 `chaos-guard-p02`，排行榜「版本记录」一栏展示每版本每人综合分。
+3. **chaos-guard 当前定位**：v1/v2/v3 位于 ref 系列与 full-go 附近（v3 榜单 chaos-guard 61.0、v3 60.9、p02 57.4，CI 重叠；原始指标几乎相同）；提升方向按 `reference.md` 是 P1-1 瓦片权重维护优先级、P1-3 全局最旧声呐中心巡检配额、把 `lost_count_` 接入修复排序；P0-1 生产单池（NewSch1122 接入）是实际客户端的最大收益项。
+4. **版本留档规则**：每个版本一个 `docs/scheduler-eval/<version>/` 目录；新增改进开新目录并重跑全部参评策略（同 seeds）。当前 v3 目录保留 `chaos-guard`（v1）、`chaos-guard-p02`（v2）、`chaos-guard-v3`（v3），排行榜「版本记录」一栏展示每版本每人综合分。
+
+## 7. 硬配置高区分度测试（2026-12-22，48×36，7 seeds，5 场景含 collapse 120s）
+
+默认 32×24 套件（§6）前 5 名在 1.3 分内、95% CI 互相重叠；为得到可区分且稳健的信号新增独立硬配置套件（`--preset hard`，数据 `docs/scheduler-eval/hard/`）：
+
+- 配置：48×36（2.25× 像素）、常规槽位 24/32/8（attack 池 64）、持续覆盖 25 px/s / 60 s、事件窗口 70 s / 周期 15 s、burst 30 px、**hotspot**（每 15 s 随机覆盖 10×10 局部方块）、**collapse**（重创恢复：开局一次性静默覆盖 45% known 像素、槽位 8/8/4、独立 120 s 窗口）；`wipe` 可单独使用但未入主榜。
+- 主场景假设：真实主要情况是**大面积、均匀、持续覆盖**（`attack`），权重以 attack 为主；`collapse`/`hotspot` 为低频异常形态保留小权重风控，`burst` 为周期性均匀小规模爆发。
+- 权重（`--suite hard`）：**fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%**；场景内仍用反对数稳健 Z（v2）；collapse 维度：恢复率 2.4 / 恢复时长 1.4（乘覆盖因子）/ 恢复上限 0.6 / 未恢复 1.2 / 重创脏像素均值 1.2，通用维度吞吐 0.4 / 冷却 0.1 / 空转 0.2 / 局部性 0.2。
+- 顺带修正：`scheduler_report.py` 聚合恢复/修复延迟时只统计事件确实发生（`burst_n>0` / `repair_n>0`）的 run，避免失败的 0 值把均值拉低、让“失败反而更快”。
+- 3 seeds × 9 策略结果：
+
+| 排名 | 调度器 | 综合 ±95%CI | fill | attack | hotspot | collapse | burst |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | ref-go | **67.3 ± 1.3** | 65.6 | **65.7** | **74.5** | 65.5 | **64.7** |
+| 2 | ref-py | 66.9 ± 1.8 | 67.2 | 63.2 | 73.5 | 68.8 | 63.9 |
+| 3 | chaos-guard (v1) | 65.6 ± 1.3 | 60.1 | 60.8 | 72.5 | 74.3 | 60.0 |
+| 4 | chaos-guard-p02 | 65.4 ± 1.2 | 60.1 | 60.8 | 71.5 | 74.3 | 59.4 |
+| 5 | chaos-guard-v3 | 65.1 ± 1.7 | 60.3 | 59.3 | 70.5 | **74.1** | 62.8 |
+| 6 | full-go | 54.1 ± 1.6 | 27.4 | 74.5 | 38.4 | 46.1 | 56.1 |
+| 7 | newsch1122 | 9.9 ± 0.1 | 66.7 | 8.4 | 0.2 | 0.3 | 1.2 |
+| 8 | classic | 5.6 ± 0.1 | 46.5 | 1.9 | 0.2 | 0.1 | 1.2 |
+| 9 | naive | 0.3 ± 0.0 | 1.2 | 0.1 | 0.2 | 0.1 | 0.9 |
+
+- collapse 原始指标（7 seeds 均值）：v1 57.4 s / p02 57.1 s / v3 58.1 s（dirty_avg 160–162）< ref-py 63.3 s < ref-go 65.5 s < full-go 76.8 s（dirty_avg 202.7）；6 家可恢复策略 7/7 全部完成。
+- 稳健性：7 seeds top5 平均 CI 1.44、top5 内部 CI 非重叠 0/10（1.3 分差仍可被单 seed 波动覆盖）；top5 与 full-go 完全分开（top6 平均 CI 1.48、非重叠 5/15）。bootstrap #1 ref-go 62% / ref-py 28% / v3 5% / v1 2% / p02 2%，top3 ref-go 99% / ref-py 91% / v1 53%；留一场景 top1 4/5 为 ref-go（去 attack→ref-py）。
+- 排序含义：ref-go 三项第一（attack 65.7 / hotspot 74.5 / burst 64.7），ref-py fill 第一（67.2）；chaos 三代靠 collapse 74.1–74.3 守住中游但 fill/attack 落后，三兄弟仅差 0.5 属同档；full-go attack 74.5 并列第一、fill 27.4 / hotspot 38.4 / collapse 46.1 仍第 6；#5→#6 差 11.0。
+- 注意：`attack` 25 px/s / 60 s 在 48×36 上累计破坏约 1500 px（≈0.87 画布），稳态脏像素约 10%；若“大面积”指并发脏像素比例更高（如 40–60 px/s），需调整 `--corrupt-rate` 并重跑。复现：`python3 tools/run_hard_suite.py --jobs 4`（约 4.5 分钟）。
+
+### 7.1 v4：守卫 suspect 修复接入软区域（2026-12-22，10 策略 × 7 seeds）
+
+诊断：v3 的动态软区域只覆盖 `step_fill`（首遍）与 `step_recover`（阈值恢复），守卫 `step_guard` 仍是 v1 的
+「每槽纯最近 suspect」，而 **attack 场景 35% 权重正落在这条未优化的守卫路径上**。7 seeds 归因排除了
+「卡冷却」这一猜测——守卫窗口内 ops 数 v3 与 ref 几乎相同（1568 vs 1582）、`cooling = 0`，真正差异是
+**移动代价**（守卫 hop 5.65 vs ref-py 5.15；首遍 v3 hop 1.32 vs ref-py 1.00 使 token 落点更分散，进一步放大守卫跳距）。
+
+`chaos-guard-v4`（别名 `chaosGuard-v4` / `chaosguard-v4` / `chaosGuardV4` / `chaos-guard-guardsoft`）把守卫
+suspect 修复选点也接入软区域代价（本区 `d` / 跨区 `d+4+d/5`），复用 `soft_select_and_submit`（`use_tail=false`），
+`fill`/`recover` 路径与 v3 逐位一致；`CHAOS_GUARD_SOFT=1/0` 可在任意 chaos 变体强制开/关。数据 `docs/scheduler-eval/hard-v4/`：
+
+| 排名 | 调度器 | 综合 ±95%CI | fill | attack | hotspot | collapse | burst |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | **chaos-guard-v4** | **68.9 ± 0.8** | 60.2 | **67.7** | 72.0 | 73.1 | **71.4** |
+| 2 | chaos-guard-v3 | 65.3 ± 1.2 | 60.2 | 59.1 | 71.0 | 71.3 | 69.6 |
+| 3 | chaos-guard (v1) | 65.2 ± 1.3 | 60.0 | 63.4 | 73.2 | 71.4 | 57.3 |
+| 4 | ref-go | 64.7 ± 1.7 | 66.4 | 60.4 | 74.2 | 60.3 | 65.4 |
+| 5 | chaos-guard-p02 | 64.0 ± 0.8 | 60.0 | 59.9 | 71.8 | 71.1 | 58.0 |
+| 6 | ref-py | 63.1 ± 2.0 | 68.1 | 55.4 | 72.9 | 63.1 | 62.5 |
+| 7 | full-go | 50.6 ± 1.2 | 27.9 | 72.8 | 36.5 | 42.1 | 54.0 |
+| 8 | newsch1122 | 1.8 ± 0.0 | 67.6 | 7.9 | 0.2 | 0.3 | 1.1 |
+| 9 | classic | 0.8 ± 0.0 | 45.0 | 1.7 | 0.2 | 0.1 | 1.1 |
+| 10 | naive | 0.2 ± 0.0 | 1.2 | 0.1 | 0.2 | 0.1 | 0.9 |
+
+- 稳健性：v4 单次范围 67.0–70.5，与第 2 名 v3（63.2–68.6）区间几乎不重叠；bootstrap（3000 次）**#1 = v4 100%**，
+  top3 v4 100% / v3 88% / v1 76% / ref-go 31%；**留一场景 top1 5/5 全部为 v4**（此前 v3 口径为 4/5 ref-go）。
+- 原始指标（与归一化无关）：attack repair_mean **7351** / p95 **21165** / dirty_avg **165.4**，优于 ref-go 7851 / 23929 / 177.3
+  与 ref-py 8221 / 25557 / 185.9——**首个在 attack 原始修复延迟上低于 ref 系的 chaos 变体**；burst 恢复均值 7908（v3 8887、ref-go 9211）；
+  collapse 恢复 55.6 s（v3 57.3、ref-py 63.7、ref-go 65.1）；`fill`（81306→81318）与 `collapse` dirty（160.3→160.1）逐位不变，符合「只改守卫分支」的设计。
+- ⚠️ **跨目录不可直接比综合分**：ref-go 在 `hard/`（9 策略）是 67.3 #1、在 `hard-v4/`（10 策略）是 64.7 #4，
+  这是反对数稳健 Z 以组内中位数为中心的相对效应（加入更强的 v4 后中位数与 MAD 尺度上移），**不是 ref-go 变差**——
+  其 attack repair_mean 7851 / dirty_avg 177.3 与 `hard/` 归档的 7577 / 176.7 属同一水平。跨版本比较请用原始指标。
+- 遗留：v4 的 fill hop 仍是 1.32（ref-py 1.00），fill 60.2 vs ref-py 68.1 仍是短板；「fill 区域内连续遍历」方案先前因
+  collapse 51.3→59.7 s 回退，需用「保留 Voronoi 归属 + 区域内 Hilbert 序」规避，尚未验证。`lost_count_`（P1-1）与守卫巡逻配额（P1-3）仍未接入。

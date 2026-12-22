@@ -32,6 +32,7 @@
   fill  专属：fill_speed, fill_t90
   attack专属：repair_mean, repair_p95, repair_out, coverage(声呐覆盖%)
   burst 专属：burst_mean, burst_max, unrecovered
+  hotspot / wipe / collapse 专属：与 burst 同构（局部方块 / 大面积随机覆盖 / 开局一次性重创的恢复率与恢复时间）
 
 权重在脚本顶部 COMMON_DIMS / SCENARIO_DIMS 中，可按自己的目标调整。
 """
@@ -117,6 +118,51 @@ SCENARIO_DIMS = {
         ("unrecovered", "未恢复爆发", "abs_inv", 1.0, "次",
          lambda r: r.get("burst_unrecovered"), None),
     ],
+    "hotspot": [
+        ("resolved", "热点恢复率", "frac", 1.4, "ratio",
+         lambda r: (r["burst_n"] / (r["burst_n"] + r["burst_unrecovered"])
+                    if (r.get("burst_n", 0) + r.get("burst_unrecovered", 0)) > 0
+                    else None), None),
+        ("burst_mean", "热点恢复均值", "cost", 0.8, "ms",
+         lambda r: r.get("burst_mean_ms") if r.get("burst_n", 0) > 0 else None,
+         _burst_cover),
+        ("burst_max", "热点恢复最大", "cost", 0.6, "ms",
+         lambda r: r.get("burst_max_ms") if r.get("burst_n", 0) > 0 else None,
+         _burst_cover),
+        ("unrecovered", "未恢复热点", "abs_inv", 1.0, "次",
+         lambda r: r.get("burst_unrecovered"), None),
+    ],
+    "wipe": [
+        ("resolved", "大覆盖恢复率", "frac", 1.4, "ratio",
+         lambda r: (r["burst_n"] / (r["burst_n"] + r["burst_unrecovered"])
+                    if (r.get("burst_n", 0) + r.get("burst_unrecovered", 0)) > 0
+                    else None), None),
+        ("burst_mean", "大覆盖恢复均值", "cost", 0.8, "ms",
+         lambda r: r.get("burst_mean_ms") if r.get("burst_n", 0) > 0 else None,
+         _burst_cover),
+        ("burst_max", "大覆盖恢复最大", "cost", 0.6, "ms",
+         lambda r: r.get("burst_max_ms") if r.get("burst_n", 0) > 0 else None,
+         _burst_cover),
+        ("unrecovered", "未恢复大覆盖", "abs_inv", 1.0, "次",
+         lambda r: r.get("burst_unrecovered"), None),
+    ],
+    "collapse": [
+        ("resolved", "重创恢复率", "frac", 2.4, "ratio",
+         lambda r: (r["burst_n"] / (r["burst_n"] + r["burst_unrecovered"])
+                    if (r.get("burst_n", 0) + r.get("burst_unrecovered", 0)) > 0
+                    else None), None),
+        ("burst_mean", "重创恢复时长", "cost", 1.4, "ms",
+         lambda r: r.get("burst_mean_ms") if r.get("burst_n", 0) > 0 else None,
+         _burst_cover),
+        ("burst_max", "重创恢复上限", "cost", 0.6, "ms",
+         lambda r: r.get("burst_max_ms") if r.get("burst_n", 0) > 0 else None,
+         _burst_cover),
+        ("unrecovered", "未恢复重创", "abs_inv", 1.2, "次",
+         lambda r: r.get("burst_unrecovered"), None),
+        ("dirty_avg", "重创脏像素均值", "cost", 1.2, "px",
+         lambda r: (r.get("dirty_avg")
+                    if r.get("corruptions", 0) > 0 else None), None),
+    ],
 }
 
 # 维护导向（attack）维度权重覆盖：主要抓战损恢复率、修复延迟与产出，
@@ -132,6 +178,39 @@ SCENARIO_WEIGHT_OVERRIDES = {
         "repair_p95": 1.5,
         "repair_out": 0.4,
         "coverage": 0.3,
+    },
+    "hotspot": {
+        "throughput": 0.4,
+        "cool_eff": 0.1,
+        "noop_eff": 0.3,
+        "locality": 0.2,
+        "resolved": 2.0,
+        "burst_mean": 1.2,
+        "burst_max": 0.8,
+        "unrecovered": 1.2,
+    },
+    "wipe": {
+        "throughput": 0.4,
+        "cool_eff": 0.1,
+        "noop_eff": 0.3,
+        "locality": 0.2,
+        "resolved": 2.0,
+        "burst_mean": 1.2,
+        "burst_max": 0.8,
+        "unrecovered": 1.2,
+    },
+    # 重创恢复：一次性大面积损坏后能否尽快回到全图正确，
+    # 重点看恢复率、恢复时长与整窗脏像素面积（平均积压）。
+    "collapse": {
+        "throughput": 0.4,
+        "cool_eff": 0.1,
+        "noop_eff": 0.2,
+        "locality": 0.2,
+        "resolved": 2.4,
+        "burst_mean": 1.4,
+        "burst_max": 0.6,
+        "unrecovered": 1.2,
+        "dirty_avg": 1.2,
     },
 }
 
@@ -188,9 +267,32 @@ PALETTE = {
     "full-go": "#ea580c",
     "chaos-guard": "#be123c",
     "chaos-guard-p02": "#f43f5e",
+    "chaos-guard-v3": "#c026d3",
+    "chaos-guard-v4": "#86198f",
     "ref-py": "#7c3aed",
 }
 FALLBACK_COLORS = ["#7c3aed", "#db2777", "#0891b2", "#65a30d", "#ea580c"]
+
+
+KEY_FIELDS["hotspot"] = list(KEY_FIELDS["burst"])
+KEY_FIELDS["wipe"] = list(KEY_FIELDS["burst"])
+KEY_FIELDS["collapse"] = [
+    ("burst_n", "burst_n", "{:.0f}"),
+    ("burst_mean_ms", "mean_ms", "{:.0f}"),
+    ("burst_max_ms", "max_ms", "{:.0f}"),
+    ("burst_unrecovered", "unrecov", "{:.0f}"),
+    ("corruptions", "corruptions", "{:.0f}"),
+    ("dirty_avg", "dirty_avg", "{:.1f}"),
+    ("dirty_max", "dirty_max", "{:.0f}"),
+    ("repair_mean_ms", "repair_mean", "{:.0f}"),
+    ("repair_p95_ms", "repair_p95", "{:.0f}"),
+    ("ok_repair", "ok_repair", "{:.0f}"),
+    ("ok_sonar", "ok_sonar", "{:.0f}"),
+    ("noop_pct", "noop%", "{:.1f}"),
+    ("ok_per_s", "ok/s", "{:.2f}"),
+    ("avg_hop", "hop", "{:.2f}"),
+]
+
 
 
 def esc(text):
@@ -261,10 +363,27 @@ def aggregate(rows):
             for field in fields:
                 if field in ("scenario", "scheduler"):
                     continue
-                values = [
-                    r[field] for r in lst
-                    if isinstance(r.get(field), (int, float))
-                ]
+                # 延迟类聚合只统计“确实发生过”的样本：否则未恢复/未修复的
+                # run 以 0 混入均值，会把恢复/修复耗时算得异常小（失败反而
+                # 显得更快），覆盖因子也拉不回来。
+                if field in ("burst_mean_ms", "burst_max_ms"):
+                    values = [
+                        r[field] for r in lst
+                        if isinstance(r.get(field), (int, float))
+                        and (r.get("burst_n") or 0) > 0
+                    ]
+                elif field in ("repair_mean_ms", "repair_p95_ms",
+                               "repair_max_ms"):
+                    values = [
+                        r[field] for r in lst
+                        if isinstance(r.get(field), (int, float))
+                        and (r.get("repair_n") or 0) > 0
+                    ]
+                else:
+                    values = [
+                        r[field] for r in lst
+                        if isinstance(r.get(field), (int, float))
+                    ]
                 if not values:
                     continue
                 agg[field] = sum(values) / len(values)
@@ -655,7 +774,7 @@ def build_report(rows, groups, scored_groups, sources):
     sched_list.sort()
     colors = {s: color_for(s, i) for i, s in enumerate(sched_list)}
 
-    key_order = ["fill", "attack", "burst"]
+    key_order = ["fill", "attack", "hotspot", "collapse", "burst", "wipe"]
     group_keys = sorted(
         groups.keys(),
         key=lambda k: (
@@ -898,7 +1017,7 @@ def write_scored_csv(path, group_keys, scored_groups, groups):
             "d_throughput", "d_cool_eff", "d_noop_eff", "d_locality",
             "d_fill_speed", "d_fill_t90", "d_resolved", "d_repair_mean",
             "d_repair_p95", "d_repair_out", "d_coverage", "d_burst_mean",
-            "d_burst_max", "d_unrecovered",
+            "d_burst_max", "d_unrecovered", "d_dirty_avg",
         ])
         for key in group_keys:
             scored = scored_groups[key]
@@ -911,7 +1030,7 @@ def write_scored_csv(path, group_keys, scored_groups, groups):
                 for dim in ("throughput", "cool_eff", "noop_eff", "locality",
                             "fill_speed", "fill_t90", "resolved", "repair_mean",
                             "repair_p95", "repair_out", "coverage", "burst_mean",
-                            "burst_max", "unrecovered"):
+                            "burst_max", "unrecovered", "dirty_avg"):
                     d = info["dims"].get(dim)
                     row.append("" if d is None or d.get("skipped")
                                else f"{d['score']:.4f}")
@@ -936,7 +1055,7 @@ def main(argv):
     groups = aggregate(rows)
     scored_groups = {key: score_group(group) for key, group in groups.items()}
 
-    key_order = ["fill", "attack", "burst"]
+    key_order = ["fill", "attack", "hotspot", "collapse", "burst", "wipe"]
     group_keys = sorted(
         groups.keys(),
         key=lambda k: (

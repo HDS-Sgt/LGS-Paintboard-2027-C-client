@@ -109,9 +109,12 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo PUB_APPLY_MATCH
 `scheduler_eval.cpp` 用**真实客户端栈**（`WorkConnection` + `Board` + `TokenPainter` + 调度器），只把传输层换成进程内 `SimServer`（同协议 RULES/TICK/BATCH、按 uid 冷却、声呐菱形、随机覆盖注入）。它不联网、不需要 fake-server 进程，可重复扫描。
 
 ```bash
-./scheduler-eval                                        # 8 个调度器 × fill/attack/burst
+./scheduler-eval                                        # 9 个调度器 × fill/attack/burst
 ./scheduler-eval --scheduler chaos-guard --scenarios attack --corrupt-rate 40
 ./scheduler-eval --scheduler chaos-guard-p02 --scenarios attack --corrupt-rate 90
+./scheduler-eval --scheduler chaos-guard-v3 --scenarios attack --corrupt-rate 90
+./scheduler-eval --preset hard --scheduler ref-go                 # 硬配置 5 场景（fill/attack/hotspot/collapse/burst）
+python3 tools/run_hard_suite.py --jobs 4                          # 硬配置 3 seeds × 9 策略 + 硬排行榜
 ./scheduler-eval --scheduler full-go --seed 20261217 --csv /tmp/full.csv
 ./scheduler-eval --help
 ```
@@ -121,28 +124,35 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo PUB_APPLY_MATCH
 - 测评对照 / 移植：`ref-py`（concertb 主干）、`ref-go`（zzwdsj 主干）、`full-go`（zzwdsj 完整 Engine 层）、`naive`（正确冷却的行序轮询基线）
 - 本仓库新增阈值恢复：`chaos-guard`（v1，别名 `chaosGuard` / `chaosguard`）——单池不预分区，初始/恢复所有槽位重画最近未完成/不合法像素，第一遍后全转 sonar+repair（suspect 优先 + 密铺中心巡逻）；30s 新鲜声呐快照估算合法像素率，`<K_ENTER`（默认 0.60）进恢复、`>K_EXIT`（默认 0.65）回守卫；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打印切换。
 - 本仓库 P0-2 状态模型：`chaos-guard-p02`（v2，别名 `chaosGuard-p02` / `chaos-guard-v2`）——Belief(`color,tick`) 只接受 `tick>=belTick` + OK 乐观写入 + `attempted`（仅 OK）+ duty 判丢（2min 半衰、`bad>=5s` 且 `good<0.5*bad`，按 `c0` 等效秒缩放）；阈值合法率必须 **Belief 正确且 `belTick` 新鲜**（纯 Belief 不判过期会在 cr90 下漏触发恢复）。默认三场景综合分与 v1 持平（中性），详细评估见 `docs/scheduler-eval/README.md`。
+- 本仓库 v3：`chaos-guard-v3`（别名 `chaosGuard-v3` / `chaosguard-v3` / `chaosGuardV3` / `chaos-guard-soft`）——在 p02 上把全铺满/恢复选点改为动态软区域（每 `c0/5≈0.2s` 按当前位置重算全图 Voronoi 归属；本区代价 `d`、跨区 `d+4+d/5`；跨区上限 S/周期仅安全阀）+ 尾部匹配（剩余非 pending 候选 ≤`CHAOS_TAIL_K`(默认2)×槽位时距离升序全局贪心匹配）；`step_guard` 未改。默认场景与 v2 基本等价（fill 53.92s vs 53.94s；cr90 3 seeds 同档 33.74 vs 33.75 ok/s），为 P1-1/P1-3 修复优先级提供区域骨架。
+- 本仓库 v4：`chaos-guard-v4`（别名 `chaosGuard-v4` / `chaosguard-v4` / `chaosGuardV4` / `chaos-guard-guardsoft`）——在 v3 上把**守卫模式的 suspect 修复选点也接入软区域代价**（复用 `soft_select_and_submit`，`use_tail=false`，跨区参数 `CHAOS_GUARD_SOFT_BASE/PCT` 默认沿用 4/20）；`fill`/`recover` 路径与 v3 逐位一致（有 suspect 时仍不跑远巡）。`CHAOS_GUARD_SOFT=1/0` 可在任意 chaos 变体上强制开/关该行为。硬配置 7 seeds 验证：attack repair_mean −10.3%、p95 −15.4%（7/7 seeds 全胜）、dirty_avg −9%，collapse/fill 不变，详见 `docs/scheduler-eval/hard-v4/README.md`。
 
-场景：`fill`（首遍）、`attack`（60s 持续覆盖，默认 10 px/等效 s）、`burst`（每 20s 一次性覆盖 30px）。默认 32×24 合成目标、槽位 16/20/4、`scale=0.05`。
+场景：`fill`（首遍）、`attack`（60s 持续覆盖，默认 10 px/等效 s）、`burst`（每 20s 一次性覆盖 30px）、`hotspot`（每 `--burst-period-ms` 随机覆盖 `--hotspot-side` 方块）、`wipe`（每周期覆盖 `--wipe-frac × known`）、`collapse`（重创恢复：开局一次性静默覆盖 `--collapse-frac` 比例 known 像素后测恢复时长，槽位 `--collapse-slots P/R/S` 默认 8/8/4、窗口 `--collapse-ms` 默认 120000，复用 `burst_*` 字段；`all` 含 6 个场景）。默认 32×24 合成目标、槽位 16/20/4、`scale=0.05`。
+
+硬配置 `--preset hard`：48×36、常规槽位 24/32/8、corrupt 25、attack 60s、事件窗口 70s/周期 15s、burst 30px、hotspot 10×10、collapse 45% + 槽位 8/8/4 + 120s 窗口（`--collapse-ms`）、scenarios=`fill,attack,hotspot,collapse,burst`。硬榜单权重（`scheduler_leaderboard.py --suite hard`）= fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%；collapse 触发 chaos-guard 的 60% 阈值 RECOVER（8/8/4 进入时 legal≈35%）。7 seeds 重测（20261217–20261223，2026-12-22）结果见 `scheduler_leaderboard_hard.html` 与 `docs/scheduler-eval/hard/README.md`（ref-go 67.3±1.3 > ref-py 66.9±1.8 > chaos-guard 65.6±1.3 > p02 65.4±1.2 > v3 65.1±1.7 > full-go 54.1±1.6 > newsch1122 9.9 > classic 5.6 > naive 0.3；collapse 场景 v1/p02 74.3、v3 74.1 / ref-py 68.8 / ref-go 65.5 / full-go 46.1；top5 平均 CI 1.44、top5 内部非重叠 0/10，bootstrap #1 ref-go 62% / ref-py 28%，top3 ref-go 99% / ref-py 91% / v1 53%）。`hotspot/wipe/collapse` 评分维度在 `scheduler_report.py`（`KEY_FIELDS` 与 `SCENARIO_DIMS` 按 burst 同构/扩展）。聚合 `burst_*` 只统计 `burst_n>0`、`repair_*` 只统计 `repair_n>0` 的 run，避免失败 0 值拉低均值。
 
 ### 评分口径（工具已固化，改权重需同步文档与排行榜）
 
 - 分组：`(scenario, paint_slots, repair_slots, sonar_slots, scale)`，组内归一化。
 - **归一化 v2（反对数稳健 Z）**：cost/gain 指标取方向化对数（cost `y=-ln x`，gain `y=ln x`），中心 `median(y)`，尺度 `max(1.4826·MAD, IQR/1.349, 0.15)`，`z` 截断 ±2.5，`score=sigmoid(z)`；百分比/比例/次数保留绝对映射；同值记 1，缺失记 0；修复延迟乘覆盖因子。
 - 维度权重在 `tools/scheduler_report.py`：通用吞吐 1.0 / 冷却 0.6 / 空转 0.6 / 局部性 0.6；`fill` 铺满 1.2 + p90 0.5；`attack` 使用 `SCENARIO_WEIGHT_OVERRIDES`：恢复率 3.0、修复均值 1.5、p95 1.5、修复产出 0.4、覆盖 0.3，通用降为吞吐 0.4 / 冷却 0.1 / 空转 0.3 / 局部性 0.2；`burst` 恢复率 1.4 / 均值 0.8 / 最大 0.6 / 未恢复 1.0。
-- 综合指数（`tools/scheduler_leaderboard.py`）：**维护导向** fill 10% + attack 65% + burst 25%；每 seed 独立评分后取均值，95% CI。
+- 综合指数（`tools/scheduler_leaderboard.py`）：默认 **维护导向** fill 10% + attack 65% + burst 25%；`--suite hard` 为 fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%；每 seed 独立评分后取均值，95% CI。
 - 组内 median/MAD 随候选集合变化：新增/删除调度器会改变所有人的绝对分（原始指标不变）。跨版本/跨权重比较看原始指标。
 - 新增/改进调度器时：`scheduler_eval.cpp` 注册名字（含 `all` 列表与 usage），`scheduler_report.py` 的 `PALETTE` 和 `scheduler_leaderboard.py` 的 `DISPLAY_NAME`、方法说明同步；重跑 3 seeds，**开新版本目录** `docs/scheduler-eval/<version>/`（不覆盖旧版），更新 `scheduler_leaderboard.html`、`docs/scheduler-benchmark.md` §6、`docs/scheduler-eval/README.md`、`README.md`。
 
 固化数据与复现：
 
 ```bash
-python3 tools/scheduler_report.py docs/scheduler-eval/v2/seed_*.csv --html /tmp/report.html
-python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v2/seed_*.csv \
+python3 tools/scheduler_report.py docs/scheduler-eval/v3/seed_*.csv --html /tmp/report.html
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v3/seed_*.csv \
   --history-dir docs/scheduler-eval \
   --html scheduler_leaderboard.html --width 32 --height 24
 ```
 
-注意：`scheduler_leaderboard.html` 与 `docs/scheduler-eval/<version>/*.csv` 已入库；`./scheduler-eval` 二进制被忽略。版本目录：`v1`（2026-12-19 7 策略基线）、`v2`（2026-12-20 8 策略，含 chaos-guard-p02）；每个版本独立保留 CSV，排行榜「版本记录」每版本一栏。当前默认 attack 脏像素远低于 40%，60% 阈值在默认三场景中不触发；验证阈值分支用高 `--corrupt-rate`（如 90）。
+注意：`scheduler_leaderboard.html`、`scheduler_leaderboard_hard.html`、`scheduler_leaderboard_hard_v4.html` 与 `docs/scheduler-eval/<version>/*.csv`、`docs/scheduler-eval/hard/*.csv`、`docs/scheduler-eval/hard-v4/*.csv` 已入库；`./scheduler-eval` 二进制被忽略。版本目录：`v1`（2026-12-19 7 策略基线）、`v2`（2026-12-20 8 策略，含 chaos-guard-p02）、`v3`（2026-12-20 9 策略，含 chaos-guard-v3）；`hard/`（v3 口径 9 策略）与 `hard-v4/`（v4 口径 10 策略，含 chaos-guard-v4）是独立硬配置套件（5 场景，不参与版本记录，`discover_versions` 跳过 `hard` 与 `hard-*`）。新增/改进调度器的正式数据仍按新版本目录留档，不要把硬配置数据混入 `--history-dir`。当前默认 attack 脏像素远低于 40%，60% 阈值在默认三场景中不触发；验证阈值分支用高 `--corrupt-rate`（如 90）。
+
+回归提示（2026-12-20 修复）：`chaos-guard-p02/v3` 的 `refresh_belief` 必须把“过期但 Belief 正确”的像素也放进 `bad_`，否则在 fill > 30s 新鲜窗口的大画布（如 64×48/82 槽）进入 RECOVER 后无任务空转。快速回归：
+`./scheduler-eval --scheduler chaos-guard-p02 --width 64 --height 48 --paint-slots 32 --repair-slots 40 --sonar-slots 10 --corrupt-rate 35 --attack-ms 30000 --scenarios attack --seed 20261217`（应看到 dirty_avg 明显低于 800、有修复样本，不再停在 RECOVER 空转）。
 
 ## 5. 协作约定
 

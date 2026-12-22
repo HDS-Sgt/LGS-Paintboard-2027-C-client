@@ -206,8 +206,9 @@ make test-fake-server
 
 ```bash
 make scheduler-eval          # 生成根目录 ./scheduler-eval
-./scheduler-eval             # 默认：7 个调度器 × fill/attack/burst 三场景
+./scheduler-eval             # 默认：9 个调度器 × fill/attack/burst 三场景
 ./scheduler-eval --scheduler newsch1122 --scenarios attack
+./scheduler-eval --preset hard --scheduler ref-go   # 高区分度硬配置（5 场景）
 ./scheduler-eval --help
 ```
 
@@ -220,11 +221,13 @@ make scheduler-eval          # 生成根目录 ./scheduler-eval
 | `full-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan`（完整 Engine 层） | 双层目标（前景 Hilbert + 背景距离环/block 轮转）、六线工作区 + 邻区级联协防、瓦片权重与 VisualScore、damaged 阈值、Belief/attempted/duty、0.9→1 渐变前后景交接（保留 ≥10%）、受损瓦片权重降序 + `c0+k·d` 拍卖、scout 巡逻；低槽位分支原样保留（n≥50 才触发） | 原 fg/bg 来自 logo 轮廓，这里以 known 众数色作背景；离线无公共流，空闲 token 用声呐密铺中心巡逻替代观测；caption 带 / `place.go` 选址搬迁 / `sizing.go` 尺寸自适应属 Bot 层未移植 |
 | `chaos-guard`（`chaosGuard`，v1） | 本仓库新增（阈值恢复基线） | 单池、不预分区；初始/恢复模式所有槽位找最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 suspect 优先 + 声呐密铺中心巡逻）；按 30s 新鲜声呐快照估算合法像素率，<60% 回全铺满、>65% 回守卫 | 未接入生产 `Engine`/CLI；默认三场景合法率始终 >60%，恢复分支不触发；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调阈值与新鲜窗口 |
 | `chaos-guard-p02`（`chaosGuard` v2） | 本仓库新增（P0-2 状态模型） | 在 v1 上落地 `reference.md` P0-2：Belief(`color,tick`) 只接受 `tick>=belTick`、OK 乐观写入、`attempted` 仅记成功落笔、duty 双向衰减判 sustained lost（2min 半衰 / bad≥5s / ratio 0.5，按 `c0` 等效秒）；阈值合法率由 Belief + 30s 新鲜度重建 | `lost_count_` 已统计但尚未接入修复优先级/巡检配额；状态语义改动不改变默认场景首遍，综合分中性（见 `docs/scheduler-eval/README.md`） |
+| `chaos-guard-v3`（`chaosGuard` v3） | 本仓库新增（动态软区域 + 尾部匹配） | 在 v2 上把全铺满/恢复选点改为：按各槽位当前位置每 `c0/5≈0.2s` 重算全图 Voronoi 归属，软代价 = 本区 `d` / 跨区 `d+4+d/5`（跨区预算 S/周期仅安全阀）；剩余非 pending 候选 ≤2×槽位时按距离升序全局贪心匹配收尾 | 守卫 `step_guard` 未改（仍是 v1 的每槽纯最近 suspect）；默认场景与 v2 基本等价（fill 53.92s vs 53.94s、cr90 同档），为 P1-1/P1-3 修复优先级与巡检配额提供骨架；`CHAOS_*` 环境变量可调 |
+| `chaos-guard-v4`（`chaosGuard` v4） | 本仓库新增（v3 + 守卫也走软区域） | 在 v3 上把守卫模式的 suspect 修复选点也接入软区域代价（本区 `d` / 跨区 `d+4+d/5`，`CHAOS_GUARD_SOFT_BASE/PCT` 可调），复用 `soft_select_and_submit` 骨架且不启用尾部匹配；`fill`/`recover` 路径与 v3 完全一致 | 未接入生产 `Engine`/CLI；`lost_count_` 仍未接入修复优先级；硬配置 7 seeds 下 attack 修复延迟较 v3 降 10–15%（见 `docs/scheduler-eval/hard-v4/README.md`） |
 | `naive` | 行序轮询基线（RoundRobin 语义） | 行序全局队列按 `p + k·S` 分给槽位，正确冷却检查 | 无修复、无声呐、无蛇形；用于代表最朴素脚本与仓库里的 `RoundRobinScheduler` 脚手架水平 |
 | 未测：`zhwapp/ZH-LSPaintboard` | 2024 年旧 HTTP API | — | 逐像素 `POST` + `sleep(30)`，与 2027 协议不可比 |
 | 未测：`Kaumkly/LGS-2027-MzNo1` | TS，2026 旧线格式 | — | 调度主链路（Todo Phase 2–6）未实现 |
 
-> 说明：`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，`full-go` 则是 `zzwdsj` `internal/pb/sched.go` 完整调度层的逐条移植（仅用于测评）；均为近似移植（见上表"未移植"），不是原项目代码。`chaos-guard`/`chaos-guard-p02` 是本仓库新增的阈值恢复与 P0-2 状态模型（非参考仓库移植）。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / naive`。
+> 说明：`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，`full-go` 则是 `zzwdsj` `internal/pb/sched.go` 完整调度层的逐条移植（仅用于测评）；均为近似移植（见上表"未移植"），不是原项目代码。`chaos-guard`/`chaos-guard-p02`/`chaos-guard-v3`/`chaos-guard-v4` 是本仓库新增的阈值恢复、P0-2 状态模型、软区域/尾部匹配与守卫软区域（非参考仓库移植）。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。
 
 三个场景（都先完成绑定，再进入阶段 1 铺满目标）：
 
@@ -239,6 +242,7 @@ make scheduler-eval          # 生成根目录 ./scheduler-eval
 - **时间加速 `--scale`**：默认 `0.05`（20 倍速），冷却与调度器循环间隔按同一系数等比缩小，报告中的耗时都换算回**等效毫秒**（与线上同尺度）；`--scale 1` 为真实时间。注意调度器内部有固定的 20ms 重排时间（`retry.due = qnow + 20000`），`--scale` 过小会放大它带来的失真（实测 ≤0.02 时 Classic 首轮明显偏慢），做精确绝对值对比请用 `--scale 0.25` 或 `1`。
 - **扫描槽位分配**：例如 `./scheduler-eval --scenarios attack --paint-slots 16 --repair-slots 24 --sonar-slots 8 --corrupt-rate 5`，或配合 `--csv out.csv` 跑多组后汇总。
 - **`--verbose`** 会把调度器/连接日志和每个槽位的 OK 数打到终端，便于定位“某个槽位被饿死”这类问题（默认静默，只输出结果表）。
+- **硬配置高区分度测试 `--preset hard`**：以 `--preset hard` 一键切换到 48×36、常规槽位 24/32/8、corrupt 25 px/s、attack 60 s、事件窗口 70 s/周期 15 s、burst 30 px、热点方块 10×10；新增场景 `hotspot`（周期性随机覆盖 `--hotspot-side` 局部方块）、`wipe`（按 `--wipe-frac` 周期性大面积随机覆盖，未纳入硬配置主榜）与 **`collapse`**（重创恢复：开局一次性静默覆盖 45% known 像素、槽位 8/8/4、120 s 窗口，触发 `chaos-guard` 60% 阈值 RECOVER）。硬配置主榜权重 `fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%`，3 seeds 结果见 `scheduler_leaderboard_hard.html`，方案对比/说明/原始指标见 `docs/scheduler-eval/hard/README.md`；全套复现 `python3 tools/run_hard_suite.py --jobs 4`。`--scenarios all` 现包含 fill/attack/burst/hotspot/wipe/collapse 六个场景（不指定时仍默认前三者）。
 - 当前默认参数下的一次观察（仅作示例，不是断言）：NewSch1122 首轮铺满比 Classic 快约 15%（矩形分块+蛇形，跳距 1.0 vs 1.4）；`attack` 中 Classic 的 `ok[repair]=0`（其 `repair_loop` 调 `plan_.claim()` 会拒绝已 `done` 的像素，只能靠声呐落笔顺带覆盖），NewSch1122 的 sonar 槽位 OK 数分布明显偏斜（`sonar_loop` 的队列上限 `sk*4` + 按槽位顺序补发导致靠前槽位占满队列），可结合 `--verbose` 的按槽统计复现。
 
 **可视化与综合量化**（`tools/scheduler_report.py`，纯 Python 标准库）：读取一次或多次 `scheduler-eval --csv` 的输出，按 `(scenario, paint/repair/sonar 槽位, scale)` 分组做归一化评分，并生成单文件 HTML 报告（综合评分表、维度条形图、雷达图、关键原始指标、多配置热力总览、评分模型说明）。
@@ -256,13 +260,20 @@ python3 tools/scheduler_report.py run_seed*.csv --html scheduler_report.html
 **排行榜（Artificial Analysis 风格，单页）**：把多个 seed 的 CSV 一起传入，生成单一榜单页：
 
 ```bash
-# 仓库按版本归档评测数据（v1=2026-12-19 基线，v2=2026-12-20 P0-2）；重生成：
-python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v2/seed_*.csv \
+# 仓库按版本归档评测数据（v1 基线 / v2 P0-2 / v3 软区域+尾匹配）；重生成：
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v3/seed_*.csv \
     --history-dir docs/scheduler-eval \
     --html scheduler_leaderboard.html --width 32 --height 24
+
+# 硬配置高区分度测试（3 seeds × 9 调度器，48×36，5 场景含 collapse；约 4 分钟）
+python3 tools/run_hard_suite.py --jobs 4
+# 等价手动生成：--suite hard --width 48 --height 36
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/hard/seed_*.csv \
+    --suite hard --width 48 --height 36 \
+    --html scheduler_leaderboard_hard.html
 ```
 
-输出：**综合指数**（维护导向场景加权：首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%，0–100；attack 内维度权重向修复结果倾斜）、3 seed 的 95% CI、排名卡（分场景得分条）、排行榜表、**版本记录（每个版本一栏）**、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。当前榜单见根目录 `scheduler_leaderboard.html`，对应 2026-12-20 的 8 调度器 × 3 seeds 数据（`docs/scheduler-eval/v2/`）；旧版本保留在 `docs/scheduler-eval/v1/`，说明见 `docs/scheduler-eval/README.md`。
+输出：**综合指数**（维护导向场景加权：首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%，0–100；attack 内维度权重向修复结果倾斜）、3 seed 的 95% CI、排名卡（分场景得分条）、排行榜表、**版本记录（每个版本一栏）**、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。当前榜单见根目录 `scheduler_leaderboard.html`，对应 2026-12-20 的 9 调度器 × 3 seeds 数据（`docs/scheduler-eval/v3/`）；旧版本保留在 `docs/scheduler-eval/v1/` 与 `v2/`，说明见 `docs/scheduler-eval/README.md`。硬配置榜单见根目录 `scheduler_leaderboard_hard.html`（数据 `docs/scheduler-eval/hard/`，分析见 `docs/scheduler-eval/hard/README.md`）。
 
 后续加竞争者时有一条硬约束：**竞争者的写入只能修改服务端画布，不能作为 `TICK` 结果返回给客户端**。`TICK.results` 与客户端发送的 BATCH 记录严格一一对应（先 bind 后 paint，没有请求 id）；把外部写入插进结果队列会让客户端按 `pend_` 顺序错配，把别人的状态当成自己的绑定/绘画结果。竞争者造成的覆盖，只能像真实服务器一样通过后续声纳（以及延迟的公共画面）被客户端观察到。
 
@@ -299,9 +310,10 @@ ikapb_protocol.md    2027 协议逐字节偏移表
 ikapb_impl_guide.md  客户端实现手册
 websock_guide.md     websock.hpp 使用与重连模板
 AGENTS.md            开发约定、踩坑记录与接手清单
-tools/               测评评分/排行榜生成脚本（scheduler_report.py / scheduler_leaderboard.py）
-docs/scheduler-eval/ 按版本归档评测原始数据（v1/ 7 策略、v2/ 8 策略，每个版本目录含 3 seeds CSV；scheduler_leaderboard.html 的输入）
+tools/               测评评分/排行榜生成脚本（scheduler_report.py / scheduler_leaderboard.py / run_hard_suite.py）
+docs/scheduler-eval/ 按版本归档评测原始数据（v1/ 7 策略、v2/ 8 策略、v3/ 9 策略，hard/ 硬配置 5 场景 9 策略；scheduler_leaderboard*.html 的输入）
 scheduler_leaderboard.html  已固化的调度器排行榜快照
+scheduler_leaderboard_hard.html  硬配置高区分度排行榜快照
 testfiles/           探针、离线解码器、自检程序
 .deps/               stb_image.h 与 zstd 头文件
 target_*.png         示例目标图
