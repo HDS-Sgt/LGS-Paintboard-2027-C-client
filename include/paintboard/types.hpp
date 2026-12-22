@@ -18,7 +18,10 @@ enum class PaintStatus : std::uint8_t {
   Cooling,
   SlotInvalid, // 2 = NO_PAINT_TOKEN
   BadToken,    // 3 = BAD_PAINT_TOKEN：token 已失效，必须废弃
-  Error
+  Banned,      // 4 = BANNED：uid 被封（可到期）
+  Closed,      // 5 = CLOSED：活动时间窗口外，绘画被拒
+  IpLimit,     // 6 = IP_LIMIT：每 IP 同时可绑定的 paint token 上限
+  Error        // 其它/未知码
 };
 
 struct PaintOp {

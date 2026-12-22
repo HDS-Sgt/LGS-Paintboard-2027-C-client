@@ -31,6 +31,7 @@ void WorkConnection::connect() {
   pend_.clear();
   bind_pending_.clear();
   bind_fail_count_ = 0;
+  bind_fail_ = BindFailBreakdown{};
 
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -181,8 +182,16 @@ void WorkConnection::handle_tick(TickEvent& event) {
 
     if (rec.bind) {
       bind_pending_.erase(rec.slot);
-      if (result.status != PaintStatus::Ok)
+      if (result.status != PaintStatus::Ok) {
         ++bind_fail_count_;
+        switch (result.status) {
+          case PaintStatus::BadToken: ++bind_fail_.bad_token; break;
+          case PaintStatus::Banned: ++bind_fail_.banned; break;
+          case PaintStatus::IpLimit: ++bind_fail_.ip_limit; break;
+          case PaintStatus::Closed: ++bind_fail_.closed; break;
+          default: ++bind_fail_.other; break;
+        }
+      }
       if (result.status == PaintStatus::BadToken) {
         retire_bad_token();
       } else if (painter) {

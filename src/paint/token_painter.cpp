@@ -160,6 +160,15 @@ void TokenPainter::on_paint_result(const PaintOp& op, PaintStatus status,
       inflight_ = 0;
       has_projected_ = false;
       break;
+    case PaintStatus::Banned:
+    case PaintStatus::Closed:
+    case PaintStatus::IpLimit:
+      // uid 被封/活动关闭/限额：不是“下一次 tick 就能好”的错误，
+      // 退避 1s 再试，避免每 tick 重发被拒（服务端按消息桶限速）。
+      inflight_ = 0;
+      has_projected_ = false;
+      not_before_ = now + 1000000;
+      break;
   }
 }
 

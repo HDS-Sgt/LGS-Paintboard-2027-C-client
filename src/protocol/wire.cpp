@@ -86,6 +86,12 @@ PaintStatus map_status(std::uint8_t code) {
       return PaintStatus::SlotInvalid;
     case 3:
       return PaintStatus::BadToken;
+    case 4:
+      return PaintStatus::Banned;
+    case 5:
+      return PaintStatus::Closed;
+    case 6:
+      return PaintStatus::IpLimit;
     default:
       return PaintStatus::Error;
   }

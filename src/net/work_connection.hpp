@@ -35,6 +35,15 @@ class WorkConnection {
   // 允许存在失败 token——调用方可以带着成功绑定的子集继续跑。
   bool binds_settled() const;
   std::size_t bind_fail_count() const { return bind_fail_count_; }
+  // 绑定失败原因分解（与 bind_fail_count 同步累计，顺序同上）。
+  struct BindFailBreakdown {
+    std::size_t bad_token = 0; // 3 = token 失效/未申领
+    std::size_t banned = 0;    // 4 = token 的 uid 被封
+    std::size_t ip_limit = 0;  // 6 = 每 IP paint token 上限
+    std::size_t closed = 0;    // 5 = 活动窗口外
+    std::size_t other = 0;     // 其它/未知
+  };
+  BindFailBreakdown bind_fail_breakdown() const { return bind_fail_; }
   // 服务器时钟（微秒），与 TICK 里的 brush.t / cooling 值同一时间域。
   Tick now() const { return clock_.now(); }
 
@@ -64,6 +73,7 @@ class WorkConnection {
   std::deque<Pend> pend_;
   std::set<SlotId> bind_pending_;
   std::size_t bind_fail_count_ = 0;
+  BindFailBreakdown bind_fail_{};
 };
 
 } // namespace paintboard
