@@ -121,7 +121,7 @@ cmp /tmp/board.ppm .protocol/public_board.ppm && echo "pub_apply MATCH"
 - **RULES 热重发没有完整生效**：`WorkConnection` 会更新 `rules_` 和时钟，但 `ClassicScheduler::prepare` 只在一开始读取 `c0_/k_`，`Board` 的尺寸也不会在运行中重建。主办方目前不热调参，所以先不处理。
 - **`RoundRobinScheduler` 只用于测试**，没有 `--scheduler` CLI；它证明 `IScheduler` 可替换，不是生产默认。
 - **`--early-us` 已解析但未使用**，不要以为它会改变派发时序。
-- **坏 token 会被跳过**：绑定返回 `BAD_PAINT_TOKEN` 的槽位不再重试，`Engine` 用成功的子集继续；日志 `[work] bind settled: X/Y bound, Z failed`。彻底清理需要重新申领或删掉 `tokens.json` 里的旧 token。
+- **坏 token 会被跳过**：绑定返回 `BAD_PAINT_TOKEN` 的槽位不再重试，`Engine` 用成功的子集继续；日志 `[work] bind settled: X/Y bound, Z failed`，紧接着 `bind failed slots: ...` 全量列出失败槽位及原因（bad_token/banned/ip_limit/closed/other）。彻底清理：`IKAPB_BIND_WAIT=1 ./main --dry-run --tokens tokens.json` 只绑定不画图，按失败槽位删掉 `tokens.json` 里的旧 token。
 - **`.protocol/` 与 `tokens.json` 不在仓库**：没有它们可以跑单测，但跑不了离线 PPM 对比和线上绘画。不要为了“让测试过”去伪造基线。
 - **`ClassicScheduler` 仍偏大**（约 570 行）：`TargetBuilder` 和 `ClassicResultHandler` 已拆出；`ProducerRunner` / `PassController` 还没拆，改生产者逻辑时仍要在这个文件里看。
 

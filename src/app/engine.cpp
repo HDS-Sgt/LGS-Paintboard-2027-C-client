@@ -260,42 +260,39 @@ int Engine::run_work() {
           }
         }
 
-        if (config_.dry_run && bind_wait && work_->binds_settled()) {
+        // 打印绑定结果；failed 槽位全量列出（便于清理 tokens.json 中的坏 token）。
+        auto report_binds = [&](const char* label) {
           std::size_t bound = 0;
-          for (const IPainter* painter : painter_ptrs_)
-            if (painter && painter->view().bound) ++bound;
-          log_.logf("[work] bind wait done: {}/{} bound, {} failed\n", bound,
-                    painter_ptrs_.size(), work_->bind_fail_count());
-          return 0;
-        }
-
-        if (scheduler_ && !started && work_->binds_settled()) {
-          std::size_t bound = 0;
-          std::size_t failed_total = 0;
           std::string failed_slots;
           for (std::size_t i = 0; i < painter_ptrs_.size(); ++i) {
             const IPainter* painter = painter_ptrs_[i];
             if (painter && painter->view().bound) {
               ++bound;
             } else {
-              ++failed_total;
-              if (failed_total <= 40) {
-                if (!failed_slots.empty())
-                  failed_slots += ' ';
-                failed_slots += std::to_string(i);
-              }
+              if (!failed_slots.empty()) failed_slots += ' ';
+              failed_slots += std::to_string(i);
             }
           }
-          log_.logf("[work] bind settled: {}/{} bound, {} failed\n", bound,
+          log_.logf("[work] {}: {}/{} bound, {} failed\n", label, bound,
                     painter_ptrs_.size(), work_->bind_fail_count());
-          if (failed_total > 0) {
+          if (work_->bind_fail_count() > 0) {
             const auto brk = work_->bind_fail_breakdown();
             log_.logf(
-                "[work] bind failed slots: {}{} "
+                "[work] bind failed slots: {} "
                 "(bad_token={} banned={} ip_limit={} closed={} other={})\n",
-                failed_slots, failed_total > 40 ? " ..." : "", brk.bad_token,
-                brk.banned, brk.ip_limit, brk.closed, brk.other);
+                failed_slots, brk.bad_token, brk.banned, brk.ip_limit,
+                brk.closed, brk.other);
           }
+          return bound;
+        };
+
+        if (config_.dry_run && bind_wait && work_->binds_settled()) {
+          report_binds("bind wait done");
+          return 0;
+        }
+
+        if (scheduler_ && !started && work_->binds_settled()) {
+          const std::size_t bound = report_binds("bind settled");
           if (bound == 0) {
             log_.logf("[work] no token bound; aborting\n");
             status_.abort.store(true);
