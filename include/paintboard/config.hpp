@@ -13,7 +13,21 @@
 
 namespace paintboard {
 
-enum class SchedulerKind { Classic, NewSch1122 };
+// 生产可选调度器。Classic / NewSch1122 是本仓库原有策略；其余为测评侧
+// 对照实现（ref-py / ref-go / full-go 移植自两个参考仓库，chaos-guard 系列
+// 与 naive 为本仓库新增），现与测评共用 src/scheduler/ 下的同一份实现。
+enum class SchedulerKind {
+  Classic,
+  NewSch1122,
+  RefPy,
+  RefGo,
+  FullGo,
+  ChaosGuard,
+  ChaosGuardP02,
+  ChaosGuardV3,
+  ChaosGuardV4,
+  Naive,
+};
 
 struct Config {
   std::vector<TokenEntry> tokens;

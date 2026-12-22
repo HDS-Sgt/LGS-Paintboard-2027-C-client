@@ -4,8 +4,12 @@
 #include "net/public_client.hpp"
 #include "net/transport.hpp"
 #include "net/work_connection.hpp"
+#include "scheduler/chaos_guard_scheduler.hpp"
 #include "scheduler/classic_scheduler.hpp"
+#include "scheduler/full_go_scheduler.hpp"
+#include "scheduler/naive_scheduler.hpp"
 #include "scheduler/new_sch1122.hpp"
+#include "scheduler/ref_schedulers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +45,60 @@ bool write_ppm(const std::string& path, const std::vector<std::uint8_t>& rgb,
 
 std::size_t group_index(Group group) {
   return static_cast<std::size_t>(group);
+}
+
+const char* scheduler_kind_name(SchedulerKind kind) {
+  switch (kind) {
+    case SchedulerKind::Classic:
+      return "classic";
+    case SchedulerKind::NewSch1122:
+      return "newsch1122";
+    case SchedulerKind::RefPy:
+      return "ref-py";
+    case SchedulerKind::RefGo:
+      return "ref-go";
+    case SchedulerKind::FullGo:
+      return "full-go";
+    case SchedulerKind::ChaosGuard:
+      return "chaos-guard";
+    case SchedulerKind::ChaosGuardP02:
+      return "chaos-guard-p02";
+    case SchedulerKind::ChaosGuardV3:
+      return "chaos-guard-v3";
+    case SchedulerKind::ChaosGuardV4:
+      return "chaos-guard-v4";
+    case SchedulerKind::Naive:
+      return "naive";
+  }
+  return "unknown";
+}
+
+// 生产与测评共用 src/scheduler/ 下的同一份调度器实现；此处只按枚举选型。
+std::unique_ptr<IScheduler> make_scheduler(SchedulerKind kind,
+                                           SchedulerDeps deps) {
+  switch (kind) {
+    case SchedulerKind::Classic:
+      return std::make_unique<ClassicScheduler>(deps);
+    case SchedulerKind::NewSch1122:
+      return std::make_unique<NewSch1122>(deps);
+    case SchedulerKind::RefPy:
+      return std::make_unique<RefPyScheduler>(deps);
+    case SchedulerKind::RefGo:
+      return std::make_unique<RefGoScheduler>(deps);
+    case SchedulerKind::FullGo:
+      return std::make_unique<FullGoScheduler>(deps);
+    case SchedulerKind::ChaosGuard:
+      return std::make_unique<ChaosGuardScheduler>(deps, false);
+    case SchedulerKind::ChaosGuardP02:
+      return std::make_unique<ChaosGuardScheduler>(deps, true);
+    case SchedulerKind::ChaosGuardV3:
+      return std::make_unique<ChaosGuardScheduler>(deps, true, true);
+    case SchedulerKind::ChaosGuardV4:
+      return std::make_unique<ChaosGuardScheduler>(deps, true, true, true);
+    case SchedulerKind::Naive:
+      return std::make_unique<NaiveScheduler>(deps);
+  }
+  return nullptr;
 }
 
 std::uint32_t backoff_ms(int failures, std::uint32_t base,
@@ -174,13 +232,9 @@ int Engine::run_work() {
         if (!config_.dry_run && !prepared) {
           const SchedulerDeps deps{queue_, painter_ptrs_, board_, config_,
                                    status_, log_};
-          const bool new_sch = config_.scheduler == SchedulerKind::NewSch1122;
-          if (new_sch)
-            scheduler_ = std::make_unique<NewSch1122>(deps);
-          else
-            scheduler_ = std::make_unique<ClassicScheduler>(deps);
+          scheduler_ = make_scheduler(config_.scheduler, deps);
           log_.logf("[main] scheduler={}\n",
-                    new_sch ? "new_sch1122" : "classic");
+                    scheduler_kind_name(config_.scheduler));
           scheduler_->prepare();
           prepared = true;
         }

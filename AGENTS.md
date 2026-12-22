@@ -120,12 +120,15 @@ python3 tools/run_hard_suite.py --jobs 4                          # 硬配置 3 
 ```
 
 调度器列表（`--scheduler all` 全部包含）：
-- 本仓库生产：`classic`、`newsch1122`
-- 测评对照 / 移植：`ref-py`（concertb 主干）、`ref-go`（zzwdsj 主干）、`full-go`（zzwdsj 完整 Engine 层）、`naive`（正确冷却的行序轮询基线）
+- 全部调度器实现都在 `src/scheduler/`（`testfiles/scheduler_eval.cpp` 复用，不再各存一份），生产端 `./main --scheduler <name>` 与 `scheduler-eval --scheduler <name>` 可选同一批名字：
+  `classic`、`newsch1122`、`ref-py`、`ref-go`、`full-go`、`chaos-guard`、`chaos-guard-p02`、`chaos-guard-v3`、`chaos-guard-v4`、`naive`
+`ref-py`（concertb 主干）、`ref-go`（zzwdsj 主干）、`full-go`（zzwdsj 完整 Engine 层）、`naive`（正确冷却的行序轮询基线）
 - 本仓库新增阈值恢复：`chaos-guard`（v1，别名 `chaosGuard` / `chaosguard`）——单池不预分区，初始/恢复所有槽位重画最近未完成/不合法像素，第一遍后全转 sonar+repair（suspect 优先 + 密铺中心巡逻）；30s 新鲜声呐快照估算合法像素率，`<K_ENTER`（默认 0.60）进恢复、`>K_EXIT`（默认 0.65）回守卫；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打印切换。
 - 本仓库 P0-2 状态模型：`chaos-guard-p02`（v2，别名 `chaosGuard-p02` / `chaos-guard-v2`）——Belief(`color,tick`) 只接受 `tick>=belTick` + OK 乐观写入 + `attempted`（仅 OK）+ duty 判丢（2min 半衰、`bad>=5s` 且 `good<0.5*bad`，按 `c0` 等效秒缩放）；阈值合法率必须 **Belief 正确且 `belTick` 新鲜**（纯 Belief 不判过期会在 cr90 下漏触发恢复）。默认三场景综合分与 v1 持平（中性），详细评估见 `docs/scheduler-eval/README.md`。
 - 本仓库 v3：`chaos-guard-v3`（别名 `chaosGuard-v3` / `chaosguard-v3` / `chaosGuardV3` / `chaos-guard-soft`）——在 p02 上把全铺满/恢复选点改为动态软区域（每 `c0/5≈0.2s` 按当前位置重算全图 Voronoi 归属；本区代价 `d`、跨区 `d+4+d/5`；跨区上限 S/周期仅安全阀）+ 尾部匹配（剩余非 pending 候选 ≤`CHAOS_TAIL_K`(默认2)×槽位时距离升序全局贪心匹配）；`step_guard` 未改。默认场景与 v2 基本等价（fill 53.92s vs 53.94s；cr90 3 seeds 同档 33.74 vs 33.75 ok/s），为 P1-1/P1-3 修复优先级提供区域骨架。
 - 本仓库 v4：`chaos-guard-v4`（别名 `chaosGuard-v4` / `chaosguard-v4` / `chaosGuardV4` / `chaos-guard-guardsoft`）——在 v3 上把**守卫模式的 suspect 修复选点也接入软区域代价**（复用 `soft_select_and_submit`，`use_tail=false`，跨区参数 `CHAOS_GUARD_SOFT_BASE/PCT` 默认沿用 4/20）；`fill`/`recover` 路径与 v3 逐位一致（有 suspect 时仍不跑远巡）。`CHAOS_GUARD_SOFT=1/0` 可在任意 chaos 变体上强制开/关该行为。硬配置 7 seeds 验证：attack repair_mean −10.3%、p95 −15.4%（7/7 seeds 全胜）、dirty_avg −9%，collapse/fill 不变，详见 `docs/scheduler-eval/hard-v4/README.md`。
+
+- **生产接入（2026-12-22）**：`PoolSchedulerBase`（`pool_scheduler_base.hpp`）统一处理 `done()`（常驻/paint-loop 不退出；带 repair 或 sonar 槽保持值守；纯 paint 组按 `all_done()` 收尾）与 `note_paint_ok()`（把 OK 计入 `status.painted`，供 `--limit` 与统计使用）。子类 `all_done()`：naive/ref-*/chaos 用基类按 `done_` 判定；full-go 覆盖为按 Belief 判定。`./main --scheduler <name>` 走 `engine.cpp` 的 `make_scheduler()` + `cli.cpp` 的 `parse_scheduler()`；`./main --fake --fake-port N --scheduler chaos-guard-v4 --image target_10.png` 已验证可完整绘制并自然退出（10 个调度器全部跑通，painted=known=150）。注意：`full-go` 单 token 下会反复重绘不收敛（低槽位分支），实测 8 个 paint token 即可收敛（painted=184 → 自然退出）；它仍是参考实现，不是稳定性基线。
 
 场景：`fill`（首遍）、`attack`（60s 持续覆盖，默认 10 px/等效 s）、`burst`（每 20s 一次性覆盖 30px）、`hotspot`（每 `--burst-period-ms` 随机覆盖 `--hotspot-side` 方块）、`wipe`（每周期覆盖 `--wipe-frac × known`）、`collapse`（重创恢复：开局一次性静默覆盖 `--collapse-frac` 比例 known 像素后测恢复时长，槽位 `--collapse-slots P/R/S` 默认 8/8/4、窗口 `--collapse-ms` 默认 120000，复用 `burst_*` 字段；`all` 含 6 个场景）。默认 32×24 合成目标、槽位 16/20/4、`scale=0.05`。
 

@@ -96,6 +96,30 @@ void test_scheduler_flag() {
   assert(dashed.ok);
   assert(dashed.config.scheduler == SchedulerKind::NewSch1122);
 
+  // 2026-12-22：对照/新增调度器迁入生产端，全部可从 CLI 选择。
+  struct Case {
+    const char* name;
+    SchedulerKind kind;
+  };
+  const Case cases[] = {
+      {"ref-py", SchedulerKind::RefPy},
+      {"ref-go", SchedulerKind::RefGo},
+      {"full-go", SchedulerKind::FullGo},
+      {"chaos-guard", SchedulerKind::ChaosGuard},
+      {"chaosGuard", SchedulerKind::ChaosGuard},
+      {"chaos-guard-p02", SchedulerKind::ChaosGuardP02},
+      {"chaos-guard-v2", SchedulerKind::ChaosGuardP02},
+      {"chaos-guard-v3", SchedulerKind::ChaosGuardV3},
+      {"chaos-guard-v4", SchedulerKind::ChaosGuardV4},
+      {"chaosGuard-v4", SchedulerKind::ChaosGuardV4},
+      {"naive", SchedulerKind::Naive},
+  };
+  for (const Case& c : cases) {
+    CliResult r = parse({"paintboard_new", "--scheduler", c.name});
+    assert(r.ok);
+    assert(r.config.scheduler == c.kind);
+  }
+
   CliResult bad = parse({"paintboard_new", "--scheduler", "bogus"});
   assert(!bad.ok);
   assert(bad.error.find("unknown scheduler") != std::string::npos);

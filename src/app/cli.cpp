@@ -150,6 +150,44 @@ bool parse_scheduler(const char* text, SchedulerKind& out) {
     out = SchedulerKind::NewSch1122;
     return true;
   }
+  if (name == "ref-py" || name == "refpy" || name == "singlepool") {
+    out = SchedulerKind::RefPy;
+    return true;
+  }
+  if (name == "ref-go" || name == "refgo") {
+    out = SchedulerKind::RefGo;
+    return true;
+  }
+  if (name == "full-go" || name == "fullgo") {
+    out = SchedulerKind::FullGo;
+    return true;
+  }
+  if (name == "chaos-guard" || name == "chaosguard") {
+    out = SchedulerKind::ChaosGuard;
+    return true;
+  }
+  if (name == "chaos-guard-p02" || name == "chaosguard-p02" ||
+      name == "chaosguardp02" || name == "chaos-guard-v2" ||
+      name == "chaosguard-v2") {
+    out = SchedulerKind::ChaosGuardP02;
+    return true;
+  }
+  if (name == "chaos-guard-v3" || name == "chaosguard-v3" ||
+      name == "chaosguardv3" || name == "chaos-guard-soft" ||
+      name == "chaosguard-soft" || name == "chaos-guard-softmatch") {
+    out = SchedulerKind::ChaosGuardV3;
+    return true;
+  }
+  if (name == "chaos-guard-v4" || name == "chaosguard-v4" ||
+      name == "chaosguardv4" || name == "chaos-guard-guardsoft" ||
+      name == "chaosguard-guardsoft") {
+    out = SchedulerKind::ChaosGuardV4;
+    return true;
+  }
+  if (name == "naive") {
+    out = SchedulerKind::Naive;
+    return true;
+  }
   return false;
 }
 
@@ -181,7 +219,10 @@ void print_usage(const char* program) {
   std::puts("  --fake-host <host>               fake-server 地址（默认 127.0.0.1）");
   std::puts("  --fake-port <port>               fake-server 端口（默认 18443）");
   std::puts("  --fake-cert <file>               信任的 fake-server 证书（默认 fake_server_cert.pem）");
-  std::puts("  --scheduler <name>               调度器：newsch1122（默认）/ classic");
+  std::puts("  --scheduler <name>               调度器：newsch1122（默认）/ classic /");
+  std::puts("                                   ref-py / ref-go / full-go / chaos-guard /");
+  std::puts("                                   chaos-guard-p02 / chaos-guard-v3 /");
+  std::puts("                                   chaos-guard-v4 / naive");
   std::puts("  --sonar-out <file.ppm>           退出时导出声纳表");
   std::puts("  --board-out <file.ppm>           退出时导出公共画面");
 }

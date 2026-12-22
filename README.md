@@ -212,22 +212,24 @@ make scheduler-eval          # 生成根目录 ./scheduler-eval
 ./scheduler-eval --help
 ```
 
-**对照调度器（测评专用，不接入生产 Engine/CLI）**：
+**全部对照/新增调度器（与生产端共用 `src/scheduler/` 下同一份实现，可用 `./main --scheduler <name>` 直接绘制）**：
 
 | 名称 | 来源 / 定位 | 移植的调度主干 | 未移植 / 不适用 |
 | --- | --- | --- | --- |
 | `ref-py` | `concertb/lgs-paintboard-2027-py` | 单池（所有槽位不分角色）；蛇形首遍连续切片；铺满后切声呐密铺巡检；`suspects` 96 格内最近优先修复、附近可疑点未冷却则原地等；否则巡逻自己的中心 | 乐观冷却（发送即推进 ready）、往返蛇形、公共流观察连接、guard↔paint 大面积回退（32×24 默认目标不触发） |
 | `ref-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan`（仅主干） | Hilbert 序切片；单池；空闲后全局最近修复（对应其层内 `base+distance` 拍卖）；否则巡逻声呐中心（侦察） | 分层目标/视觉权重瓦片/前后景交接/邻域协防/选址搬迁/尺寸自适应/运行期 Policy（单层合成目标无对应物） |
 | `full-go` | `zzwdsj/LGS-Paintboard-2027-GPT-plan`（完整 Engine 层） | 双层目标（前景 Hilbert + 背景距离环/block 轮转）、六线工作区 + 邻区级联协防、瓦片权重与 VisualScore、damaged 阈值、Belief/attempted/duty、0.9→1 渐变前后景交接（保留 ≥10%）、受损瓦片权重降序 + `c0+k·d` 拍卖、scout 巡逻；低槽位分支原样保留（n≥50 才触发） | 原 fg/bg 来自 logo 轮廓，这里以 known 众数色作背景；离线无公共流，空闲 token 用声呐密铺中心巡逻替代观测；caption 带 / `place.go` 选址搬迁 / `sizing.go` 尺寸自适应属 Bot 层未移植 |
-| `chaos-guard`（`chaosGuard`，v1） | 本仓库新增（阈值恢复基线） | 单池、不预分区；初始/恢复模式所有槽位找最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 suspect 优先 + 声呐密铺中心巡逻）；按 30s 新鲜声呐快照估算合法像素率，<60% 回全铺满、>65% 回守卫 | 未接入生产 `Engine`/CLI；默认三场景合法率始终 >60%，恢复分支不触发；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调阈值与新鲜窗口 |
+| `chaos-guard`（`chaosGuard`，v1） | 本仓库新增（阈值恢复基线） | 单池、不预分区；初始/恢复模式所有槽位找最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 suspect 优先 + 声呐密铺中心巡逻）；按 30s 新鲜声呐快照估算合法像素率，<60% 回全铺满、>65% 回守卫 | 默认三场景合法率始终 >60%，恢复分支不触发；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调阈值与新鲜窗口 |
 | `chaos-guard-p02`（`chaosGuard` v2） | 本仓库新增（P0-2 状态模型） | 在 v1 上落地 `reference.md` P0-2：Belief(`color,tick`) 只接受 `tick>=belTick`、OK 乐观写入、`attempted` 仅记成功落笔、duty 双向衰减判 sustained lost（2min 半衰 / bad≥5s / ratio 0.5，按 `c0` 等效秒）；阈值合法率由 Belief + 30s 新鲜度重建 | `lost_count_` 已统计但尚未接入修复优先级/巡检配额；状态语义改动不改变默认场景首遍，综合分中性（见 `docs/scheduler-eval/README.md`） |
 | `chaos-guard-v3`（`chaosGuard` v3） | 本仓库新增（动态软区域 + 尾部匹配） | 在 v2 上把全铺满/恢复选点改为：按各槽位当前位置每 `c0/5≈0.2s` 重算全图 Voronoi 归属，软代价 = 本区 `d` / 跨区 `d+4+d/5`（跨区预算 S/周期仅安全阀）；剩余非 pending 候选 ≤2×槽位时按距离升序全局贪心匹配收尾 | 守卫 `step_guard` 未改（仍是 v1 的每槽纯最近 suspect）；默认场景与 v2 基本等价（fill 53.92s vs 53.94s、cr90 同档），为 P1-1/P1-3 修复优先级与巡检配额提供骨架；`CHAOS_*` 环境变量可调 |
-| `chaos-guard-v4`（`chaosGuard` v4） | 本仓库新增（v3 + 守卫也走软区域） | 在 v3 上把守卫模式的 suspect 修复选点也接入软区域代价（本区 `d` / 跨区 `d+4+d/5`，`CHAOS_GUARD_SOFT_BASE/PCT` 可调），复用 `soft_select_and_submit` 骨架且不启用尾部匹配；`fill`/`recover` 路径与 v3 完全一致 | 未接入生产 `Engine`/CLI；`lost_count_` 仍未接入修复优先级；硬配置 7 seeds 下 attack 修复延迟较 v3 降 10–15%（见 `docs/scheduler-eval/hard-v4/README.md`） |
+| `chaos-guard-v4`（`chaosGuard` v4） | 本仓库新增（v3 + 守卫也走软区域） | 在 v3 上把守卫模式的 suspect 修复选点也接入软区域代价（本区 `d` / 跨区 `d+4+d/5`，`CHAOS_GUARD_SOFT_BASE/PCT` 可调），复用 `soft_select_and_submit` 骨架且不启用尾部匹配；`fill`/`recover` 路径与 v3 完全一致 | `lost_count_` 仍未接入修复优先级；硬配置 7 seeds 下 attack 修复延迟较 v3 降 10–15%（见 `docs/scheduler-eval/hard-v4/README.md`） |
 | `naive` | 行序轮询基线（RoundRobin 语义） | 行序全局队列按 `p + k·S` 分给槽位，正确冷却检查 | 无修复、无声呐、无蛇形；用于代表最朴素脚本与仓库里的 `RoundRobinScheduler` 脚手架水平 |
 | 未测：`zhwapp/ZH-LSPaintboard` | 2024 年旧 HTTP API | — | 逐像素 `POST` + `sleep(30)`，与 2027 协议不可比 |
 | 未测：`Kaumkly/LGS-2027-MzNo1` | TS，2026 旧线格式 | — | 调度主链路（Todo Phase 2–6）未实现 |
 
-> 说明：`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，`full-go` 则是 `zzwdsj` `internal/pb/sched.go` 完整调度层的逐条移植（仅用于测评）；均为近似移植（见上表"未移植"），不是原项目代码。`chaos-guard`/`chaos-guard-p02`/`chaos-guard-v3`/`chaos-guard-v4` 是本仓库新增的阈值恢复、P0-2 状态模型、软区域/尾部匹配与守卫软区域（非参考仓库移植）。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。
+> 实现位置：这些调度器现都在 `src/scheduler/`（`pool_scheduler_base.hpp` 提供共用基类、`naive_scheduler.hpp` / `ref_schedulers.hpp` / `full_go_scheduler.hpp` / `chaos_guard_scheduler.hpp`），`testfiles/scheduler_eval.cpp` 直接复用，不再各存一份。生产端 `./main --scheduler <name>` 可选：`newsch1122`（默认）/ `classic` / `ref-py` / `ref-go` / `full-go` / `chaos-guard` / `chaos-guard-p02` / `chaos-guard-v3` / `chaos-guard-v4` / `naive`。
+
+`ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，`full-go` 则是 `zzwdsj` `internal/pb/sched.go` 完整调度层的逐条移植；均为近似移植（见上表"未移植"），不是原项目代码。`chaos-guard`/`chaos-guard-p02`/`chaos-guard-v3`/`chaos-guard-v4` 是本仓库新增的阈值恢复、P0-2 状态模型、软区域/尾部匹配与守卫软区域（非参考仓库移植）。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。
 
 三个场景（都先完成绑定，再进入阶段 1 铺满目标）：
 

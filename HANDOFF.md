@@ -7,7 +7,7 @@
 
 - 仓库：`HDS-Sgt/LGS-Paintboard-2027-C-client`，分支 `main`，remote `origin`（HTTPS）。2026-12-21 的 v3 + 硬配置（含 collapse 120s / 10-35-20-20-15 权重）改动**尚未提交**；历史提交 `38567fe` 已推送（P0-2 + 版本化榜单）。
 - 工作区数据：`docs/scheduler-eval/` 为**版本目录 + 硬配置套件**——`v1/` 7 策略基线、`v2/` 8 策略（P0-2）、`v3/` 9 策略（+ `chaos-guard-v3`）、`hard/` 硬配置 5 场景 × 9 策略、`hard-v4/` 硬配置 5 场景 × 10 策略（+ `chaos-guard-v4`，v3 口径基线保留在 `hard/`）（`fill/attack/hotspot/collapse/burst`，48×36，常规 24/32/8、collapse 8/8/4 + 120s 窗口）。`scheduler_leaderboard.html`、`scheduler_leaderboard_hard.html`、`scheduler_leaderboard_hard_v4.html` 已入库；编译产物仍忽略。
-- 调度器：生产默认 `NewSch1122`；测评侧 10 个策略 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。
+- 调度器：10 个策略 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。**2026-12-22 起全部迁入 `src/scheduler/` 并接入生产 `./main --scheduler <name>`**（生产默认仍是 `newsch1122`）；`testfiles/scheduler_eval.cpp` 复用同一份实现。
 - 默认三场景排行榜（v3，fill 10/attack 65/burst 25，3 seeds）：`ref-py` 62.1±2.6 / `chaos-guard` 61.0±3.0 / `full-go` 60.9±0.5 / `chaos-guard-v3` 60.9±2.1 / `ref-go` 60.8±3.7 / `chaos-guard-p02` 57.4±2.9 / `newsch1122` 14.8 / `classic` 6.6 / `naive` 1.8（top5 挤在 1.3 分内）。
 - **新增硬配置高区分度测试（collapse 120s + 10/35/20/20/15 权重，2026-12-22 补到 7 seeds：20261217–20261223）**：
   1. `ref-go` 67.3 ± 1.3（attack 65.7 / hotspot 74.5 / burst 64.7 均第一）
@@ -84,6 +84,8 @@ python3 tools/run_hard_suite.py --jobs 4
 17. **2026-12-22 硬配置补到 7 seeds（20261217–20261223）**：重跑 63 个任务（9 策略 × 7 seeds × 5 场景，约 9.5 分钟），重生成 `docs/scheduler-eval/hard/seed_*.csv`、`scheduler_leaderboard_hard.html`；结果 ref-go 67.3±1.3 > ref-py 66.9±1.8 > chaos-guard 65.6±1.3 > p02 65.4±1.2 > v3 65.1±1.7 > full-go 54.1±1.6；top5 平均 CI 1.44、内部非重叠 0/10，bootstrap #1 ref-go 62% / ref-py 28%、top3 ref-go 99% / ref-py 91%；说明 3 seeds 的 p02 #1 是噪声，7 seeds 下 ref-go/ref-py 明显占优、chaos 三兄弟同档且 collapse 仍最强。文档同步。
 18. **v4 守卫软区域（2026-12-22）**：诊断出 v3 的软区域只覆盖 `step_fill`/`step_recover`，守卫 `step_guard` 仍是 v1 的「每槽纯最近 suspect」，而 attack 35% 权重正落在该路径；7 seeds 归因排除「卡冷却」（守卫窗口内 ops 1568 vs ref 1582、`cooling=0`），确认是移动代价（hop 5.65 vs ref-py 5.15）。新增 `chaos-guard-v4`（别名 `chaosGuard-v4` / `chaosguard-v4` / `chaosGuardV4` / `chaos-guard-guardsoft`）：守卫 suspect 修复也走软区域代价，复用 `soft_select_and_submit`（`use_tail=false`），`fill`/`recover` 与 v3 逐位一致；`CHAOS_GUARD_SOFT=1/0` 可在任意 chaos 变体强制开/关，`CHAOS_GUARD_SOFT_BASE/PCT` 调跨区惩罚。`soft_select_and_submit` 改为返回提交数、跨区代价参数化（不影响 v3 行为）。`discover_versions` 扩展为跳过 `hard` 与 `hard-*`；`run_hard_suite.py` 纳入 v4；leaderboard/report 补显示名与配色。新增 `docs/scheduler-eval/hard-v4/`（10 策略 × 7 seeds × 5 场景，70 任务约 10 分钟）与 `scheduler_leaderboard_hard_v4.html`：**v4 68.9±0.8 #1** > v3 65.3±1.2 > v1 65.2±1.3 > ref-go 64.7±1.7 > p02 64.0±0.8 > ref-py 63.1±2.0 > full-go 50.6±1.2；bootstrap #1 v4 100%、留一场景 top1 5/5 全为 v4；原始指标 attack repair_mean 7351 / p95 21165 优于 ref-go 7851 / 23929，fill/collapse 逐位不变。`hard/`（v3 口径）保留为对照基线。
 
+19. **全部调度器迁入生产端（2026-12-22）**：把 `testfiles/scheduler_eval.cpp` 里匿名命名空间的 6 组调度器（`EvalPoolSchedulerBase`/`NaiveScheduler`/`PoolRefScheduler`+`RefPy`+`RefGo`/`ChaosGuardScheduler`/`FullGoScheduler` 与 `hilbert_index`）原样切到 `src/scheduler/`（`pool_scheduler_base.hpp` 改名 `PoolSchedulerBase`，另 4 个头文件），eval 改为 include 复用、删掉内联副本（文件从 3714 降到 ~1406 行）；`config.hpp` `SchedulerKind` 加 8 项、`cli.cpp` `parse_scheduler`/usage 支持全部名称与别名、`engine.cpp` 加 `make_scheduler()`/`scheduler_kind_name()` 分派；补生产语义缺口：`PoolSchedulerBase::done()`（沿用 Classic 的常驻/值守/纯 paint 收尾语义，full-go 覆盖为按 Belief 判定）与 `note_paint_ok()`（OK 计入 `status.painted`，否则 `--limit` 失效、统计恒 0）。假服务端闭环验证 10/10 调度器：`target_10.png`（150 px）均可画满并自然退出，`--limit 20` 生效；`full-go` 单 token 反复重绘、8 token 收敛。README/AGENTS/HANDOFF/eval 注释同步。
+
 ## 3. 最新评测结果（v2，3 seeds，32×24，槽位 16/20/4，维护导向）
 
 | 排名 | 调度器 | 综合 ±95%CI | fill | attack | burst |
@@ -104,8 +106,10 @@ v3 vs v2 原始指标（同批 3 seeds）：fill 53.92s vs 53.94s（hop 均 1.31
 
 ## 4. 调度器与测评口径要点
 
-- 生产调度：`src/scheduler/new_sch1122.cpp`（默认），`classic_scheduler.cpp`（基线）。
-- 测评对照和新增策略只在 `testfiles/scheduler_eval.cpp`，不接入生产 `Engine`/CLI。
+- 生产调度：`src/scheduler/new_sch1122.cpp`（默认），`classic_scheduler.cpp`（基线）。其余 8 个（`ref-py`/`ref-go`/`full-go`/`chaos-guard` 系列/`naive`）已迁入 `src/scheduler/` 并可用 `./main --scheduler <name>` 直接绘制：
+  `pool_scheduler_base.hpp`（共用基类：`init_common`/`submit_op`/`done()`/`note_paint_ok`）、`naive_scheduler.hpp`、`ref_schedulers.hpp`、`full_go_scheduler.hpp`、`chaos_guard_scheduler.hpp`；
+  `config.hpp` 的 `SchedulerKind` 扩为 10 项，`cli.cpp` 的 `parse_scheduler` 接受全部名称与别名，`engine.cpp` 用 `make_scheduler()` 分派。
+  测试命令：`./fake-server --port 18630 --width 32 --height 32 &` 然后 `./main --fake --fake-port 18630 --scheduler chaos-guard-v4 --image target_10.png`（10 个调度器实测均可画满并自然退出；`full-go` 需多 token 才收敛）。
 - `chaos-guard` 状态机：初始/恢复全铺满（最近未完成像素）→ 第一遍后全部 sonar+repair（suspect 优先、无 suspect 到声呐密铺中心巡逻）→ 用带 30s 新鲜窗口的声呐快照估算合法像素率（未观测/过期按不合法），`<K_ENTER=0.60` 回恢复、`>K_EXIT=0.65` 回守卫。环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打切换日志。
 - `chaos-guard-p02`：在 v1 上加 `Belief(color,tick)`（`tick>=belTick` 单调接受 + OK 乐观写入）、`attempted`（仅 OK）、duty（2min 半衰、bad≥5s 且 good<0.5×bad 判丢、`c0` 等效秒）；阈值合法率=Belief 正确且 `belTick` 在 30s 新鲜窗口内（unknown/过期/错色算不合法）。`lost_count_` 目前只做状态/调试，未接入修复优先级。
 - `chaos-guard-v3`：在 p02 上把全铺满/恢复选点改为动态软区域（每 `c0/5≈0.2s` 按 bound 槽位当前位置重算全图 Voronoi `owner`，无位置用行序均匀虚拟锚点；本区代价 `d`、跨区 `d+4+d/5`；每归属周期跨区上限 S 仅安全阀）+ 尾部匹配（剩余非 pending 候选 ≤2×槽位时按距离升序贪心匹配，每槽/像素至多一次）。`ready_limit()` 等价于 `ready_for` 并用单调距离过滤；`step_guard` 未改。
@@ -117,7 +121,7 @@ v3 vs v2 原始指标（同批 3 seeds）：fill 53.92s vs 53.94s（hop 均 1.31
 1. **chaos-guard 的阈值效果还没在真实压力场景证明**：默认三场景不触发 `<60%`；cr90 压力下 v1/p02 都能触发恢复但与不切换对照的净收益仍小（两模式共享全部槽位，区别只是是否重画未见/坏像素）。下一步应把 `lost_count_` 接入修复优先级/巡检配额，并做“阈值切换 vs 不切换”的正式 A/B。
 
 2. **合法像素率的数据来源**：离线只能用声呐快照 + 新鲜窗口近似；线上若有公共画面/服务端统计，应替换 `refresh_snapshot()` 里的估算，避免陈旧声呐把被覆盖像素误判合法（或过短窗口把未重访像素算非法）。
-3. **chaos-guard 更适合固定角色模型**：`NewSch1122` 在守卫阶段只有 20 repair + 4 sonar 工作、16 paint 易闲置；把 `<K` 时全部槽位切换为全铺满才会带来真实容量增益。当前只固化在测评侧，未改生产 `Engine`/CLI。
+3. **chaos-guard 更适合固定角色模型**：`NewSch1122` 在守卫阶段只有 20 repair + 4 sonar 工作、16 paint 易闲置；把 `<K` 时全部槽位切换为全铺满才会带来真实容量增益。已随 2026-12-22 的迁移接入生产 `Engine`/CLI（`--scheduler chaos-guard`）。
 4. **full-go 首遍长尾**：两层目标 + 0.9→1 渐变交接导致 fill 65s（ref 51.7s），在维护导向权重下综合排第 2、attack 第 1；如要对齐实际 zzwdsj 目标，应改用带 logo/背景语义的目标图和分层指标（前景完成时间/VisualScore 曲线）。
 5. **评分模型**：归一化 v2 以组内中位数为中心，候选集变化会改变绝对分；当前 3 seeds 的 CI 仍有重叠（尤其前 3 名）。若做正式对外榜单，建议增加 seeds 数并固定参评集合。
 6. **未做的生产项**：线上长跑/408/4005 等关闭码的真实环境回归；`scheduler_eval` 尚未计算按槽均衡/分段延迟/时序脏像素等 E 指标；`full-go` 的 caption/选址/尺寸自适应属 Bot 层未迁移。
