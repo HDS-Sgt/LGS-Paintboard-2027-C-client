@@ -52,7 +52,9 @@ struct Config {
   std::uint32_t repair_follow = 2;
   std::uint64_t early_us = 0;
 
-  SchedulerKind scheduler = SchedulerKind::NewSch1122;
+  // 默认使用 chaos-guard-v4（阈值恢复 + 动态软区域，硬配置 10 策略 7 seeds #1）；
+  // 需要旧的分块/密铺策略时显式 --scheduler newsch1122 / classic。
+  SchedulerKind scheduler = SchedulerKind::ChaosGuardV4;
   bool observe = false, no_public = false, daemon = false, dry_run = false;
   std::uint64_t limit = 0;
   std::string sonar_out, board_out;

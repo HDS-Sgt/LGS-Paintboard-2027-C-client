@@ -9,14 +9,65 @@
 - 工作流：`wss://<host>/ws?public=0`，绑定槽位、发送 `BATCH`、解析 `TICK`。
 - 分层核心：`Board`（画面）/ `PaintQueue`（全局队列）/ `TokenPainter`（单 token 句柄）/ `WorkConnection`（工作连接）/ `IScheduler`（可替换调度策略）/ `Engine`（组装与生命周期）。
 - 支持 PNG/JPG（`stb_image`）或 PPM 目标图、单像素 `--draw`、常驻 `--paint-loop`。
+- 默认调度器 `chaos-guard-v4`（阈值恢复 + 动态软区域 + 尾部匹配，硬配置 10 策略 × 7 seeds 排名第 1），可用 `--scheduler` 切换 `newsch1122` / `classic` 等 10 个策略。
 
 > 本项目只对接 2027 协议。协议权威来源是上游 [`Ikaleio/ikapb`](https://github.com/Ikaleio/ikapb) 的 `docs/protocol.md`；本仓库的 `ikapb_protocol.md` 是逐字节偏移表，`ikapb_impl_guide.md` 是实现手册。
 
 ## 调度器
 
-默认 `NewSch1122`；`ClassicScheduler` 保留原来的「绘制 / 修复 / 声纳三组生产者 + 时间优先队列」，作为线上基线可通过 `--scheduler classic` 选用。
+### 默认调度器：`chaos-guard-v4`
 
-`NewSch1122`（默认）复用同一套 `Plan` / 队列 / 结果处理，但把三个组的策略改成了分块维护：
+不传 `--scheduler` 时默认使用 `chaos-guard-v4`（也可显式 `--scheduler chaos-guard-v4` / `chaosGuard-v4`）。
+它由本仓库从 v1 迭代到 v4，是针对"持续覆盖 + 大面积破坏后恢复"的**单池阈值恢复**策略；在硬配置
+（48×36，5 场景，`fill/attack/hotspot/collapse/burst` 权重 10/35/20/20/15）10 策略 × 7 seeds 评测中
+综合 **68.9 ± 0.8，排名第 1**（bootstrap #1 = 100%，留一场景 top1 5/5）：
+
+| 排名 | 调度器 | 综合 ±95%CI | fill | attack | hotspot | collapse | burst |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | **chaos-guard-v4**（默认） | **68.9 ± 0.8** | 60.2 | **67.7** | 72.0 | 73.1 | **71.4** |
+| 2 | chaos-guard-v3 | 65.3 ± 1.2 | 60.2 | 59.1 | 71.0 | 71.3 | 69.6 |
+| 3 | chaos-guard (v1) | 65.2 ± 1.3 | 60.0 | 63.4 | 73.2 | 71.4 | 57.3 |
+| 4 | ref-go | 64.7 ± 1.7 | 66.4 | 60.4 | 74.2 | 60.3 | 65.4 |
+| 5 | chaos-guard-p02 | 64.0 ± 0.8 | 60.0 | 59.9 | 71.8 | 71.1 | 58.0 |
+| 6 | ref-py | 63.1 ± 2.0 | 68.1 | 55.4 | 72.9 | 63.1 | 62.5 |
+
+原始指标（与归一化无关）上，v4 的 attack 修复延迟 **repair_mean 7351 ms / p95 21165 ms / dirty_avg 165.4**，
+优于 ref-go（7851 / 23929 / 177.3）与 ref-py（8221 / 25557 / 185.9）；collapse 恢复 55.6 s（v3 57.3、ref-py 63.7、ref-go 65.1）；
+burst 恢复均值 7908 ms（v3 8887、ref-go 9211）。完整数据与口径（含跨目录不可直接比综合分的说明）见
+[`docs/scheduler-eval/hard-v4/README.md`](docs/scheduler-eval/hard-v4/README.md) 与 `scheduler_leaderboard_hard_v4.html`。
+
+**工作方式**（单池：所有已绑定 token 不分 paint/repair/sonar 角色，统一参与调度）：
+
+1. **铺满（fill）**：每个槽位负责离自己最近的未完成像素；第一遍完成后进入守卫。
+2. **守卫（guard）**：优先修最近的 `suspects`（声呐/结果判定为已观测且颜色错误），没有 suspect 时轮流到声呐密铺中心
+   巡逻取观测。v4 把 suspect 修复也接入软区域代价，且本区/跨区权重可调。
+3. **恢复（RECOVER）**：p02 的 Belief/attempted/duty 状态模型按声呐实时估算合法像素率（30 s 新鲜窗口），
+   低于 `K_ENTER`（默认 60%）时切回"全铺满"重画未完成/不合法像素，回到 `K_EXIT`（默认 65%）后再守卫。
+
+v1 → v4 的四步演进：
+
+- **v1 阈值恢复**：单池不预分区，合法率跌破 60% 自动回到全铺满，高于 65% 回守卫。
+- **v2（p02）状态模型**：Belief(`color,tick`) 只接受 `tick >= belTick`、OK 结果乐观写入、`attempted` 只记成功落笔，
+  `duty` 双向衰减判持续丢失（2 min 半衰、`bad ≥ 5 s`、`good < 0.5·bad`）；阈值合法率必须 Belief 正确**且新鲜**。
+- **v3 动态软区域 + 尾部匹配**：每 `c0/5 ≈ 0.2 s` 按各槽位当前位置重算全图 Voronoi 归属；选点用软代价
+  （本区 `d`，跨区 `d + 4 + d/5`，跨区预算 `S/周期` 仅作安全阀），既保留分区局部性，又允许抢别人的空闲像素；
+  剩余候选 ≤ `tail_k`（默认 2）×槽位时按距离升序做全局贪心匹配收尾，降低收尾跳距。
+- **v4 守卫也走软区域**：把 `step_guard` 的 suspect 修复从"每槽纯最近 suspect"接入同一套软区域选点
+  （`fill`/`recover` 路径与 v3 逐位一致）。7 seeds A/B 下 attack 修复延迟再降 10–15%（7/7 seeds 全胜）。
+
+调参环境变量（不设即默认）：`CHAOS_K`（进入恢复阈值，默认 0.60）、`CHAOS_EXIT`（退出恢复，默认 0.65）、
+`CHAOS_FRESH_S`（新鲜窗口秒，默认 30）、`CHAOS_REGION_DIV`（区域重算周期 `c0/div`，默认 5）、
+`CHAOS_STEAL_BASE` / `CHAOS_STEAL_PCT`（跨区软代价基数/百分比，默认 4 / 20）、`CHAOS_STEAL_BUDGET`（每周期跨区预算，默认槽位数）、
+`CHAOS_TAIL_K`（尾部匹配阈值倍数，默认 2）、`CHAOS_GUARD_SOFT=0/1`（强制开关守卫软区域，v4 默认开）、
+`CHAOS_GUARD_SOFT_BASE` / `CHAOS_GUARD_SOFT_PCT`（守卫软代价参数）、`CHAOS_DEBUG=1`（打印模式切换）。
+
+使用注意：**单池**意味着 `tokens.json` 里三组 token 都会被当作画布绘制池使用，日志里的 `repair/sonar` 计数是 op 的 group
+角标、不是角色分工；需要固定"绘制/修复/声纳"三组分工时请用 `--scheduler newsch1122` 或 `classic`。
+v4 的首遍 hop 为 1.32（纯硬切片 ref-py 为 1.00、fill 得分 68.1 vs 60.2），它的优势在持续覆盖、攻击修复与 `collapse` 重创恢复。
+
+### 其它内置调度器
+
+`NewSch1122`：早期的分块维护策略（固定三组角色），现在显式 `--scheduler newsch1122` 选用：
 
 | 组 | NewSch1122 的策略 |
 |---|---|
@@ -25,6 +76,9 @@
 | repair | 末尾 16 个 repair 槽保持自由，按全局 damaged/stale 扫描；其余 repair 槽绑定声纳中心分区（槽少时连续分块，槽多时多槽共享中心），按自己中心菱形覆盖区的最新声纳读数只修 damaged/stale 的 known 像素，不再无条件重画中心点。 |
 
 `NewSch1122` 的 paint 每波预算会自动抬到块数（`max(round_cap, blocks)`），避免 `blocks > round_cap` 时只有最上面几行块被服务。设 `IKAPB_PAINT_LOG=1` 可打印 grid、块矩形、每槽首末像素、入队顺序和每轮计数。
+
+`ClassicScheduler` 保留最早的「绘制 / 修复 / 声纳三组生产者 + 时间优先队列」，作为线上基线可通过 `--scheduler classic` 选用。
+其余对照/移植调度器（`ref-py` / `ref-go` / `full-go` / `naive`）见下文[调度器策略测评](#调度器策略测评scheduler-eval)。
 
 ## 构建
 
@@ -48,10 +102,10 @@ make test       # 只构建测试二进制，不自动运行
 # 画一个像素，收到 1 次 OK 后退出，并导出声纳表
 ./main --draw 100,100,FF0000 --limit 1 --sonar-out /tmp/sonar.ppm
 
-# 把图片刷到画布（偏移默认 0,0）
+# 把图片刷到画布（默认调度器 chaos-guard-v4；偏移默认 0,0）
 ./main --image target_40.png --limit 1000
 
-# 实验调度器：矩形分块 paint + 密铺 sonar + 匀配 repair
+# 显式指定调度器：固定三组角色（矩形分块 paint + 密铺 sonar + 匀配 repair）
 ./main --scheduler newsch1122 --image target.png --offset 880,0 --paint-loop 1 --daemon
 
 # 只绑定并打印第一帧 TICK，不落笔
@@ -65,7 +119,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 ./main --dry-run
 
 | 参数 | 说明 |
 |---|---|
-| `--scheduler <name>` | `newsch1122`（默认）或 `classic` |
+| `--scheduler <name>` | `chaos-guard-v4`（默认）/ `newsch1122` / `classic` / `ref-py` / `ref-go` / `full-go` / `chaos-guard` / `chaos-guard-p02` / `chaos-guard-v3` / `naive` |
 | `--token <uuid>` / `--token-paint <uuid>` | 绘制组 token，可重复；也可用 `IKAPB_TOKEN` |
 | `--token-repair <uuid>` / `--token-sonar <uuid>` | 修复组 / 声纳组 token，可重复 |
 | `--tokens <file.json>` | 从 JSON 读取三组 token，默认自动读 `./tokens.json` |
@@ -196,7 +250,7 @@ make fake-server        # 编译 ./fake-server，并在需要时生成自签证�
 make test-fake-server
 ```
 
-它构建 `testfiles/fake_server_test`，跑直接状态机测试、公共流 `SNAPSHOT`/`PUBLIC`/带 `since` 补发测试，以及一个 NewSch1122 的 16×16 端到端场景；端到端同时开公共观察连接，最终断言服务端画布和公共流画面都逐像素等于目标图。测试显式使用 `NewSch1122`；当前默认调度器也是 `NewSch1122`。
+它构建 `testfiles/fake_server_test`，跑直接状态机测试、公共流 `SNAPSHOT`/`PUBLIC`/带 `since` 补发测试，以及一个 NewSch1122 的 16×16 端到端场景；端到端同时开公共观察连接，最终断言服务端画布和公共流画面都逐像素等于目标图。测试显式使用 `NewSch1122`；当前默认调度器是 `chaos-guard-v4`。
 
 证书默认生成在仓库根目录：`fake_server_cert.pem` / `fake_server_key.pem`（自签、`SAN=IP:127.0.0.1`，已被 `.gitignore` 忽略）。
 
@@ -222,12 +276,12 @@ make scheduler-eval          # 生成根目录 ./scheduler-eval
 | `chaos-guard`（`chaosGuard`，v1） | 本仓库新增（阈值恢复基线） | 单池、不预分区；初始/恢复模式所有槽位找最近未完成/不合法像素重画，第一遍后全部转 sonar+repair（最近 suspect 优先 + 声呐密铺中心巡逻）；按 30s 新鲜声呐快照估算合法像素率，<60% 回全铺满、>65% 回守卫 | 默认三场景合法率始终 >60%，恢复分支不触发；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调阈值与新鲜窗口 |
 | `chaos-guard-p02`（`chaosGuard` v2） | 本仓库新增（P0-2 状态模型） | 在 v1 上落地 `reference.md` P0-2：Belief(`color,tick`) 只接受 `tick>=belTick`、OK 乐观写入、`attempted` 仅记成功落笔、duty 双向衰减判 sustained lost（2min 半衰 / bad≥5s / ratio 0.5，按 `c0` 等效秒）；阈值合法率由 Belief + 30s 新鲜度重建 | `lost_count_` 已统计但尚未接入修复优先级/巡检配额；状态语义改动不改变默认场景首遍，综合分中性（见 `docs/scheduler-eval/README.md`） |
 | `chaos-guard-v3`（`chaosGuard` v3） | 本仓库新增（动态软区域 + 尾部匹配） | 在 v2 上把全铺满/恢复选点改为：按各槽位当前位置每 `c0/5≈0.2s` 重算全图 Voronoi 归属，软代价 = 本区 `d` / 跨区 `d+4+d/5`（跨区预算 S/周期仅安全阀）；剩余非 pending 候选 ≤2×槽位时按距离升序全局贪心匹配收尾 | 守卫 `step_guard` 未改（仍是 v1 的每槽纯最近 suspect）；默认场景与 v2 基本等价（fill 53.92s vs 53.94s、cr90 同档），为 P1-1/P1-3 修复优先级与巡检配额提供骨架；`CHAOS_*` 环境变量可调 |
-| `chaos-guard-v4`（`chaosGuard` v4） | 本仓库新增（v3 + 守卫也走软区域） | 在 v3 上把守卫模式的 suspect 修复选点也接入软区域代价（本区 `d` / 跨区 `d+4+d/5`，`CHAOS_GUARD_SOFT_BASE/PCT` 可调），复用 `soft_select_and_submit` 骨架且不启用尾部匹配；`fill`/`recover` 路径与 v3 完全一致 | `lost_count_` 仍未接入修复优先级；硬配置 7 seeds 下 attack 修复延迟较 v3 降 10–15%（见 `docs/scheduler-eval/hard-v4/README.md`） |
+| `chaos-guard-v4`（`chaosGuard` v4，**默认**） | 本仓库新增（v3 + 守卫也走软区域） | 在 v3 上把守卫模式的 suspect 修复选点也接入软区域代价（本区 `d` / 跨区 `d+4+d/5`，`CHAOS_GUARD_SOFT_BASE/PCT` 可调），复用 `soft_select_and_submit` 骨架且不启用尾部匹配；`fill`/`recover` 路径与 v3 完全一致 | `lost_count_` 仍未接入修复优先级；硬配置 10 策略 × 7 seeds 综合第 1（68.9±0.8，bootstrap #1 100%，留一场景 5/5），见上文与 `docs/scheduler-eval/hard-v4/README.md` |
 | `naive` | 行序轮询基线（RoundRobin 语义） | 行序全局队列按 `p + k·S` 分给槽位，正确冷却检查 | 无修复、无声呐、无蛇形；用于代表最朴素脚本与仓库里的 `RoundRobinScheduler` 脚手架水平 |
 | 未测：`zhwapp/ZH-LSPaintboard` | 2024 年旧 HTTP API | — | 逐像素 `POST` + `sleep(30)`，与 2027 协议不可比 |
 | 未测：`Kaumkly/LGS-2027-MzNo1` | TS，2026 旧线格式 | — | 调度主链路（Todo Phase 2–6）未实现 |
 
-> 实现位置：这些调度器现都在 `src/scheduler/`（`pool_scheduler_base.hpp` 提供共用基类、`naive_scheduler.hpp` / `ref_schedulers.hpp` / `full_go_scheduler.hpp` / `chaos_guard_scheduler.hpp`），`testfiles/scheduler_eval.cpp` 直接复用，不再各存一份。生产端 `./main --scheduler <name>` 可选：`newsch1122`（默认）/ `classic` / `ref-py` / `ref-go` / `full-go` / `chaos-guard` / `chaos-guard-p02` / `chaos-guard-v3` / `chaos-guard-v4` / `naive`。
+> 实现位置：这些调度器现都在 `src/scheduler/`（`pool_scheduler_base.hpp` 提供共用基类、`naive_scheduler.hpp` / `ref_schedulers.hpp` / `full_go_scheduler.hpp` / `chaos_guard_scheduler.hpp`），`testfiles/scheduler_eval.cpp` 直接复用，不再各存一份。生产端 `./main --scheduler <name>` 可选：`chaos-guard-v4`（默认）/ `newsch1122` / `classic` / `ref-py` / `ref-go` / `full-go` / `chaos-guard` / `chaos-guard-p02` / `chaos-guard-v3` / `naive`。
 
 `ref-py`/`ref-go` 是把两个参考仓库的**调度主干**按同一协议栈、同一模拟服务端、同一 seed 重写的对照实现，`full-go` 则是 `zzwdsj` `internal/pb/sched.go` 完整调度层的逐条移植；均为近似移植（见上表"未移植"），不是原项目代码。`chaos-guard`/`chaos-guard-p02`/`chaos-guard-v3`/`chaos-guard-v4` 是本仓库新增的阈值恢复、P0-2 状态模型、软区域/尾部匹配与守卫软区域（非参考仓库移植）。`--scheduler all` 现在包含 `classic / newsch1122 / ref-py / ref-go / full-go / chaos-guard / chaos-guard-p02 / chaos-guard-v3 / chaos-guard-v4 / naive`。
 
@@ -244,7 +298,7 @@ make scheduler-eval          # 生成根目录 ./scheduler-eval
 - **时间加速 `--scale`**：默认 `0.05`（20 倍速），冷却与调度器循环间隔按同一系数等比缩小，报告中的耗时都换算回**等效毫秒**（与线上同尺度）；`--scale 1` 为真实时间。注意调度器内部有固定的 20ms 重排时间（`retry.due = qnow + 20000`），`--scale` 过小会放大它带来的失真（实测 ≤0.02 时 Classic 首轮明显偏慢），做精确绝对值对比请用 `--scale 0.25` 或 `1`。
 - **扫描槽位分配**：例如 `./scheduler-eval --scenarios attack --paint-slots 16 --repair-slots 24 --sonar-slots 8 --corrupt-rate 5`，或配合 `--csv out.csv` 跑多组后汇总。
 - **`--verbose`** 会把调度器/连接日志和每个槽位的 OK 数打到终端，便于定位“某个槽位被饿死”这类问题（默认静默，只输出结果表）。
-- **硬配置高区分度测试 `--preset hard`**：以 `--preset hard` 一键切换到 48×36、常规槽位 24/32/8、corrupt 25 px/s、attack 60 s、事件窗口 70 s/周期 15 s、burst 30 px、热点方块 10×10；新增场景 `hotspot`（周期性随机覆盖 `--hotspot-side` 局部方块）、`wipe`（按 `--wipe-frac` 周期性大面积随机覆盖，未纳入硬配置主榜）与 **`collapse`**（重创恢复：开局一次性静默覆盖 45% known 像素、槽位 8/8/4、120 s 窗口，触发 `chaos-guard` 60% 阈值 RECOVER）。硬配置主榜权重 `fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%`，3 seeds 结果见 `scheduler_leaderboard_hard.html`，方案对比/说明/原始指标见 `docs/scheduler-eval/hard/README.md`；全套复现 `python3 tools/run_hard_suite.py --jobs 4`。`--scenarios all` 现包含 fill/attack/burst/hotspot/wipe/collapse 六个场景（不指定时仍默认前三者）。
+- **硬配置高区分度测试 `--preset hard`**：以 `--preset hard` 一键切换到 48×36、常规槽位 24/32/8、corrupt 25 px/s、attack 60 s、事件窗口 70 s/周期 15 s、burst 30 px、热点方块 10×10；新增场景 `hotspot`（周期性随机覆盖 `--hotspot-side` 局部方块）、`wipe`（按 `--wipe-frac` 周期性大面积随机覆盖，未纳入硬配置主榜）与 **`collapse`**（重创恢复：开局一次性静默覆盖 45% known 像素、槽位 8/8/4、120 s 窗口，触发 `chaos-guard` 60% 阈值 RECOVER）。硬配置主榜权重 `fill 10% + attack 35% + hotspot 20% + collapse 20% + burst 15%`：v4 口径 10 策略 × 7 seeds 结果见 `scheduler_leaderboard_hard_v4.html`（数据 `docs/scheduler-eval/hard-v4/`，**chaos-guard-v4 第 1：68.9±0.8**），v3 口径 9 策略 × 7 seeds 见 `scheduler_leaderboard_hard.html`（数据 `docs/scheduler-eval/hard/`）；方案对比/说明/原始指标见 `docs/scheduler-eval/hard-v4/README.md` 与 `docs/scheduler-eval/hard/README.md`；全套复现 `python3 tools/run_hard_suite.py --jobs 4`。`--scenarios all` 现包含 fill/attack/burst/hotspot/wipe/collapse 六个场景（不指定时仍默认前三者）。
 - 当前默认参数下的一次观察（仅作示例，不是断言）：NewSch1122 首轮铺满比 Classic 快约 15%（矩形分块+蛇形，跳距 1.0 vs 1.4）；`attack` 中 Classic 的 `ok[repair]=0`（其 `repair_loop` 调 `plan_.claim()` 会拒绝已 `done` 的像素，只能靠声呐落笔顺带覆盖），NewSch1122 的 sonar 槽位 OK 数分布明显偏斜（`sonar_loop` 的队列上限 `sk*4` + 按槽位顺序补发导致靠前槽位占满队列），可结合 `--verbose` 的按槽统计复现。
 
 **可视化与综合量化**（`tools/scheduler_report.py`，纯 Python 标准库）：读取一次或多次 `scheduler-eval --csv` 的输出，按 `(scenario, paint/repair/sonar 槽位, scale)` 分组做归一化评分，并生成单文件 HTML 报告（综合评分表、维度条形图、雷达图、关键原始指标、多配置热力总览、评分模型说明）。
@@ -267,15 +321,15 @@ python3 tools/scheduler_leaderboard.py docs/scheduler-eval/v3/seed_*.csv \
     --history-dir docs/scheduler-eval \
     --html scheduler_leaderboard.html --width 32 --height 24
 
-# 硬配置高区分度测试（3 seeds × 9 调度器，48×36，5 场景含 collapse；约 4 分钟）
-python3 tools/run_hard_suite.py --jobs 4
+# 硬配置高区分度测试（v4 口径 10 策略 × 7 seeds，48×36，5 场景含 collapse；约 12 分钟）
+python3 tools/run_hard_suite.py --jobs 4 --out-dir docs/scheduler-eval/hard-v4 --html scheduler_leaderboard_hard_v4.html
 # 等价手动生成：--suite hard --width 48 --height 36
-python3 tools/scheduler_leaderboard.py docs/scheduler-eval/hard/seed_*.csv \
+python3 tools/scheduler_leaderboard.py docs/scheduler-eval/hard-v4/seed_*.csv \
     --suite hard --width 48 --height 36 \
-    --html scheduler_leaderboard_hard.html
+    --html scheduler_leaderboard_hard_v4.html
 ```
 
-输出：**综合指数**（维护导向场景加权：首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%，0–100；attack 内维度权重向修复结果倾斜）、3 seed 的 95% CI、排名卡（分场景得分条）、排行榜表、**版本记录（每个版本一栏）**、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。当前榜单见根目录 `scheduler_leaderboard.html`，对应 2026-12-20 的 9 调度器 × 3 seeds 数据（`docs/scheduler-eval/v3/`）；旧版本保留在 `docs/scheduler-eval/v1/` 与 `v2/`，说明见 `docs/scheduler-eval/README.md`。硬配置榜单见根目录 `scheduler_leaderboard_hard.html`（数据 `docs/scheduler-eval/hard/`，分析见 `docs/scheduler-eval/hard/README.md`）。
+输出：**综合指数**（维护导向场景加权：首遍铺满 10% + 持续抗扰 65% + 突发恢复 25%，0–100；attack 内维度权重向修复结果倾斜）、多 seed 的 95% CI、排名卡（分场景得分条）、排行榜表、**版本记录（每个版本一栏）**、分场景维度得分对照、关键原始指标 duel 图、多 seed 均值 ±标准差明细表与方法说明。当前榜单见根目录 `scheduler_leaderboard.html`，对应 2026-12-20 的 9 调度器 × 3 seeds 数据（`docs/scheduler-eval/v3/`）；旧版本保留在 `docs/scheduler-eval/v1/` 与 `v2/`，说明见 `docs/scheduler-eval/README.md`。硬配置榜单：**`scheduler_leaderboard_hard_v4.html`**（`docs/scheduler-eval/hard-v4/`，10 策略 × 7 seeds，**chaos-guard-v4 第 1**，分析见 `docs/scheduler-eval/hard-v4/README.md`）与 `scheduler_leaderboard_hard.html`（`docs/scheduler-eval/hard/`，v3 口径 9 策略 × 7 seeds，分析见 `docs/scheduler-eval/hard/README.md`）。
 
 后续加竞争者时有一条硬约束：**竞争者的写入只能修改服务端画布，不能作为 `TICK` 结果返回给客户端**。`TICK.results` 与客户端发送的 BATCH 记录严格一一对应（先 bind 后 paint，没有请求 id）；把外部写入插进结果队列会让客户端按 `pend_` 顺序错配，把别人的状态当成自己的绑定/绘画结果。竞争者造成的覆盖，只能像真实服务器一样通过后续声纳（以及延迟的公共画面）被客户端观察到。
 
@@ -297,9 +351,14 @@ docs/ONBOARDING.md   10 分钟接手页：分层、数据流、旧名映射、�
 HANDOFF.md           跨会话交接摘要（状态、网络、已修 bug、待办）
 include/paintboard/  公共接口：types/config/board/paint_queue/painter/scheduler/engine
 src/                 实现：base/protocol/board/paint/net/scheduler/app
-  scheduler/classic_scheduler.cpp   ClassicScheduler + Plan/target_complete
-  scheduler/new_sch1122.cpp         NewSch1122（密铺 sonar / 匀配 repair / 分块 paint）
-  scheduler/sonar_tiling.cpp        菱形密铺中心枚举与分块
+  scheduler/chaos_guard_scheduler.hpp  ChaosGuardScheduler（默认 chaos-guard-v4；v1/p02/v3/v4 共用）
+  scheduler/pool_scheduler_base.hpp    PoolSchedulerBase + hilbert_index
+  scheduler/naive_scheduler.hpp        NaiveScheduler
+  scheduler/ref_schedulers.hpp         RefPy / RefGo（参考仓库主干移植）
+  scheduler/full_go_scheduler.hpp      FullGoScheduler（zzwdsj 完整调度层移植）
+  scheduler/classic_scheduler.cpp      ClassicScheduler + Plan/target_complete
+  scheduler/new_sch1122.cpp            NewSch1122（密铺 sonar / 匀配 repair / 分块 paint）
+  scheduler/sonar_tiling.cpp           菱形密铺中心枚举与分块
 legacy/main_legacy.cpp  旧单文件客户端，仅作历史参考，不参与构建
 main                 `make` 生成的客户端
 Makefile             构建 `main` 与全部测试
@@ -313,9 +372,10 @@ ikapb_impl_guide.md  客户端实现手册
 websock_guide.md     websock.hpp 使用与重连模板
 AGENTS.md            开发约定、踩坑记录与接手清单
 tools/               测评评分/排行榜生成脚本（scheduler_report.py / scheduler_leaderboard.py / run_hard_suite.py）
-docs/scheduler-eval/ 按版本归档评测原始数据（v1/ 7 策略、v2/ 8 策略、v3/ 9 策略，hard/ 硬配置 5 场景 9 策略；scheduler_leaderboard*.html 的输入）
+docs/scheduler-eval/ 按版本归档评测原始数据（v1/ 7 策略、v2/ 8 策略、v3/ 9 策略；hard/ 硬配置 v3 口径 9 策略、hard-v4/ 硬配置 v4 口径 10 策略，均 7 seeds；scheduler_leaderboard*.html 的输入）
 scheduler_leaderboard.html  已固化的调度器排行榜快照
-scheduler_leaderboard_hard.html  硬配置高区分度排行榜快照
+scheduler_leaderboard_hard.html  硬配置 v3 口径排行榜快照
+scheduler_leaderboard_hard_v4.html  硬配置 v4 口径排行榜快照（chaos-guard-v4 #1）
 testfiles/           探针、离线解码器、自检程序
 .deps/               stb_image.h 与 zstd 头文件
 target_*.png         示例目标图

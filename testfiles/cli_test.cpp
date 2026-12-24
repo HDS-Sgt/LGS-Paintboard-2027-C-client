@@ -86,7 +86,8 @@ void test_no_public() {
 void test_scheduler_flag() {
   CliResult def = parse({"paintboard_new"});
   assert(def.ok);
-  assert(def.config.scheduler == SchedulerKind::NewSch1122);
+  // 2026-12-24：默认调度器由 newsch1122 切换为 chaos-guard-v4。
+  assert(def.config.scheduler == SchedulerKind::ChaosGuardV4);
 
   CliResult classic = parse({"paintboard_new", "--scheduler", "classic"});
   assert(classic.ok);

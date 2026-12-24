@@ -121,7 +121,7 @@ python3 tools/run_hard_suite.py --jobs 4                          # 硬配置 3 
 
 调度器列表（`--scheduler all` 全部包含）：
 - 全部调度器实现都在 `src/scheduler/`（`testfiles/scheduler_eval.cpp` 复用，不再各存一份），生产端 `./main --scheduler <name>` 与 `scheduler-eval --scheduler <name>` 可选同一批名字：
-  `classic`、`newsch1122`、`ref-py`、`ref-go`、`full-go`、`chaos-guard`、`chaos-guard-p02`、`chaos-guard-v3`、`chaos-guard-v4`、`naive`
+  `classic`、`newsch1122`、`ref-py`、`ref-go`、`full-go`、`chaos-guard`、`chaos-guard-p02`、`chaos-guard-v3`、`chaos-guard-v4`（默认）、`naive`
 `ref-py`（concertb 主干）、`ref-go`（zzwdsj 主干）、`full-go`（zzwdsj 完整 Engine 层）、`naive`（正确冷却的行序轮询基线）
 - 本仓库新增阈值恢复：`chaos-guard`（v1，别名 `chaosGuard` / `chaosguard`）——单池不预分区，初始/恢复所有槽位重画最近未完成/不合法像素，第一遍后全转 sonar+repair（suspect 优先 + 密铺中心巡逻）；30s 新鲜声呐快照估算合法像素率，`<K_ENTER`（默认 0.60）进恢复、`>K_EXIT`（默认 0.65）回守卫；环境变量 `CHAOS_K` / `CHAOS_EXIT` / `CHAOS_FRESH_S` 可调，`CHAOS_DEBUG=1` 打印切换。
 - 本仓库 P0-2 状态模型：`chaos-guard-p02`（v2，别名 `chaosGuard-p02` / `chaos-guard-v2`）——Belief(`color,tick`) 只接受 `tick>=belTick` + OK 乐观写入 + `attempted`（仅 OK）+ duty 判丢（2min 半衰、`bad>=5s` 且 `good<0.5*bad`，按 `c0` 等效秒缩放）；阈值合法率必须 **Belief 正确且 `belTick` 新鲜**（纯 Belief 不判过期会在 cr90 下漏触发恢复）。默认三场景综合分与 v1 持平（中性），详细评估见 `docs/scheduler-eval/README.md`。
